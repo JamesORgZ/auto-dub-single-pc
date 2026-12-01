@@ -66,6 +66,7 @@ USE_GPU_SERVER = True
 GPU_SERVER_URL = "http://127.0.0.1:8000"
 CPU_SERVER_URL = ""  # v9 hybrid: VPS CPU server for ASR/analyze/Demucs ("" = all local)
 CPU_SERVER_TOKEN = ""
+CPU_SERVER_SSH = ""  # v13: SSH target for the auto-tunnel (e.g. "root@66.179.242.94"); "" = no auto-tunnel
 
 VOXCPM_CFG_VALUE = 1.65
 VOXCPM_STEPS = 15
@@ -131,7 +132,7 @@ def load_runtime_config() -> None:
     """app.py မှ သိမ်းထားသော dub_config.json Setting များကို အလိုအလျောက် ဖတ်ယူခြင်း"""
     global ASR_ENGINE, DIARIZER_ENGINE, HF_TOKEN, MAIN_DUB_ENGINE, USE_GPU_SERVER
     global GPU_SERVER_URL, VOXCPM_CFG_VALUE, VOXCPM_STEPS, VOXCPM_BASE_SPEED
-    global CPU_SERVER_URL, CPU_SERVER_TOKEN
+    global CPU_SERVER_URL, CPU_SERVER_TOKEN, CPU_SERVER_SSH
     global USE_VOICE_REFS_FOR_VOXCPM, AUTO_EXTRACT_DRAMA_VOICE_REFS, ENABLE_EMOTION_ACTING, ENABLE_VOXCPM_EMOTION_HINT
     global ENABLE_GEMINI_TIMING_FIT, AUTO_SHORTEN_LONG_LINES_WITH_GEMINI
     global EXPORT_NEON_HIGH_ASS, AUTO_SELECT_PRO, SKIP_IF_ALL_OUTPUT_EXISTS
@@ -155,6 +156,7 @@ def load_runtime_config() -> None:
         GPU_SERVER_URL = str(cfg.get("gpu_server_url", GPU_SERVER_URL)).strip()
         CPU_SERVER_URL = str(cfg.get("cpu_server_url", CPU_SERVER_URL)).strip()
         CPU_SERVER_TOKEN = str(cfg.get("cpu_server_token", CPU_SERVER_TOKEN)).strip()
+        CPU_SERVER_SSH = str(cfg.get("cpu_server_ssh", CPU_SERVER_SSH)).strip()
         VOXCPM_CFG_VALUE = float(cfg.get("voxcpm_cfg_value", VOXCPM_CFG_VALUE))
         VOXCPM_STEPS = int(cfg.get("voxcpm_steps", VOXCPM_STEPS))
         VOXCPM_BASE_SPEED = float(cfg.get("voxcpm_base_speed", VOXCPM_BASE_SPEED))
@@ -753,6 +755,52 @@ def _auth_headers_for(server_url: str) -> dict:
     return {}
 
 
+_TUNNEL_PROC = None
+
+
+def _ensure_tunnel() -> None:
+    """v13: when cpu_server_url points at a local SSH-tunnel port and
+    cpu_server_ssh is configured, start the tunnel ourselves if it is
+    down. Key auth only (BatchMode) so no password prompt can appear;
+    the ssh process is detached and keeps serving later runs, exactly
+    like the old tunnel window - except nobody has to open it."""
+    global _TUNNEL_PROC
+    if not CPU_SERVER_SSH or not CPU_SERVER_URL:
+        return
+    m = re.match(r"https?://127\.0\.0\.1:(\d+)", CPU_SERVER_URL.strip())
+    if not m:
+        return
+    if check_gpu_server_alive(CPU_SERVER_URL):
+        return
+    cmd = [
+        "ssh", "-N",
+        "-o", "BatchMode=yes",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
+        "-L", f"{m.group(1)}:127.0.0.1:8000",
+        CPU_SERVER_SSH,
+    ]
+    try:
+        flags = 0
+        if os.name == "nt":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        _TUNNEL_PROC = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        print(f"  [Tunnel] SSH tunnel \u1021\u101c\u102d\u102f\u1021\u101c\u1031\u103b\u102c\u1000\u103a \u1016\u103d\u1004\u1037\u103a\u1014\u1031\u1015\u102b\u101e\u100a\u103a ({CPU_SERVER_SSH})...")
+        import time as _time
+        for _ in range(20):
+            _time.sleep(1)
+            if check_gpu_server_alive(CPU_SERVER_URL):
+                print("  [Tunnel] Tunnel \u1010\u1000\u103a\u101c\u102c\u1015\u103c\u102e")
+                return
+        print("  [Tunnel Warn] Tunnel \u1019\u1010\u1000\u103a\u101c\u102c\u1015\u102b - SSH key login \u1005\u1005\u103a\u1015\u102b (\u101e\u102d\u102f\u1037) 3_open_vps_tunnel.bat \u1000\u102d\u102f \u101c\u1000\u103a\u1016\u103c\u1004\u1037\u103a \u1016\u103d\u1004\u1037\u103a\u1015\u102b")
+    except Exception as e:
+        print(f"  [Tunnel Warn] {e}")
+
+
 def cpu_route_url() -> str:
     """v9 hybrid: ASR / analyze / Demucs go to the VPS CPU server when
     cpu_server_url is set in dub_config.json (MiniCPM stays local - it
@@ -762,6 +810,7 @@ def cpu_route_url() -> str:
     if not CPU_SERVER_URL:
         return GPU_SERVER_URL
     if _CPU_ROUTE_CACHE["url"] is None:
+        _ensure_tunnel()
         if check_gpu_server_alive(CPU_SERVER_URL):
             print(f"  [CPU Server ON] {CPU_SERVER_URL} (VPS) -> ASR/analyze/Demucs \u1000\u102d\u102f VPS \u1019\u103e\u102c \u101c\u102f\u1015\u103a\u1019\u100a\u103a")
             _CPU_ROUTE_CACHE["url"] = CPU_SERVER_URL
