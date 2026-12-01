@@ -2262,20 +2262,23 @@ async def _read_latest_gemini_reply(page, response_selectors: list[str]) -> str:
     try:
         js_txt = await page.evaluate(
             """() => {
-                const sels = [
-                    'model-response message-content',
-                    'model-response',
-                    'message-content',
-                    '.model-response-text',
-                    '.markdown-main-panel',
-                    '.markdown'
-                ];
+                // v6: read ONLY the last <model-response>. The v5
+                // longest-match also matched the USER prompt bubble
+                // (also .markdown / message-content), so the reader
+                // flickered between prompt and reply and the stability
+                // check never fired.
+                const responses = document.querySelectorAll('model-response');
+                if (responses.length) {
+                    const t = (responses[responses.length - 1].innerText || '').trim();
+                    if (t) return t;
+                }
+                const sels = ['message-content', '.markdown-main-panel', '.markdown'];
                 let best = '';
                 for (const sel of sels) {
                     const els = document.querySelectorAll(sel);
-                    for (let i = els.length - 1; i >= 0; i--) {
-                        const t = (els[i].innerText || '').trim();
-                        if (t.length > best.length) { best = t; break; }
+                    if (els.length) {
+                        const t = (els[els.length - 1].innerText || '').trim();
+                        if (t.length > best.length) best = t;
                     }
                 }
                 return best;
@@ -2349,6 +2352,7 @@ async def _send_prompt_and_get_reply(
     print("  -> Prompt sent to Gemini Web. Waiting for response...")
 
     last_text = ""
+    last_sig = None
     stable_ticks = 0
     elapsed = 0.0
     hard_limit = MAX_WAIT_SECONDS + 300
@@ -2364,18 +2368,18 @@ async def _send_prompt_and_get_reply(
         if current_text and current_text != prev_reply and (
             "-->" in current_text or "|" in current_text or len(current_text) > 35
         ):
-            if current_text == last_text:
+            # v6: stability by signature (length + first 200 chars), not
+            # exact equality - Gemini's UI re-renders the reply node and
+            # tiny trailing diffs kept resetting the v5 exact-match check,
+            # so a finished reply was never accepted. The generating flag
+            # is no longer part of acceptance (it false-positived before).
+            sig = (len(current_text), current_text[:200])
+            if sig == last_sig:
                 stable_ticks += 1
-                # v5: accept a stable reply after 3 ticks when Gemini says
-                # it stopped, OR after 10 stable ticks even if the Stop
-                # button check false-positives (it did in production: the
-                # full reply sat on screen while status read generating...
-                # for the whole 300s window).
-                if stable_ticks >= 3 and not generating:
-                    return current_text
-                if stable_ticks >= 10:
+                if stable_ticks >= 3:
                     return current_text
             else:
+                last_sig = sig
                 last_text = current_text
                 stable_ticks = 0
 
