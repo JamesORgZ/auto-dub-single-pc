@@ -771,53 +771,162 @@ def cpu_route_url() -> str:
     return _CPU_ROUTE_CACHE["url"]
 
 
-def request_remote_separate(server_url: str, raw_audio: Path, out_vocals: Path, out_bgm: Path) -> bool:
-    """v9 hybrid: run Demucs on the CPU (VPS) server instead of locally.
-    Uploads the extracted audio once, then downloads vocals + no_vocals
-    into the caller's cache paths. Returns False on any failure so the
-    caller falls back to local Demucs."""
-    try:
-        url = server_url.rstrip("/") + "/separate_vocals"
-        boundary = f"----SepBoundary{uuid.uuid4().hex}"
-        body = io.BytesIO()
+_SEP_CHUNK_BYTES = 32 * 1024 * 1024
+
+
+def _sep_post_form(server_url: str, path: str, fields: dict,
+                   file_field: str = None, file_name: str = None,
+                   file_bytes: bytes = None, timeout: int = 300) -> dict:
+    boundary = f"----SepBoundary{uuid.uuid4().hex}"
+    body = io.BytesIO()
+    for k, v in (fields or {}).items():
         body.write(f"--{boundary}\r\n".encode("utf-8"))
-        body.write(b'Content-Disposition: form-data; name="audio"; filename="original_audio.wav"\r\n')
-        body.write(b"Content-Type: audio/wav\r\n\r\n")
-        body.write(raw_audio.read_bytes())
+        body.write(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        body.write(f"{v}\r\n".encode("utf-8"))
+    if file_field:
+        body.write(f"--{boundary}\r\n".encode("utf-8"))
+        body.write(f'Content-Disposition: form-data; name="{file_field}"; filename="{file_name}"\r\n'.encode("utf-8"))
+        body.write(b"Content-Type: application/octet-stream\r\n\r\n")
+        body.write(file_bytes or b"")
         body.write(b"\r\n")
-        body.write(f"--{boundary}--\r\n".encode("utf-8"))
-        payload = body.getvalue()
-        headers = {
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Content-Length": str(len(payload)),
-        }
-        headers.update(_auth_headers_for(server_url))
-        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-        print(f"  -> [CPU Server] Demucs \u1000\u102d\u102f VPS \u1019\u103e\u102c \u101c\u102f\u1015\u103a\u1014\u1031\u1015\u102b\u101e\u100a\u103a (upload {len(payload) // (1024 * 1024)} MB)...")
-        with _NO_PROXY_OPENER.open(req, timeout=10800) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-        job_id = str(result.get("id") or "")
-        if result.get("status") != "ok" or not job_id:
-            print(f"  [CPU Server Warn] separate failed: {result}")
+    body.write(f"--{boundary}--\r\n".encode("utf-8"))
+    payload = body.getvalue()
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(payload)),
+    }
+    headers.update(_auth_headers_for(server_url))
+    req = urllib.request.Request(
+        server_url.rstrip("/") + path, data=payload, headers=headers, method="POST"
+    )
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _sep_get_json(server_url: str, path: str, timeout: int = 60) -> dict:
+    req = urllib.request.Request(
+        server_url.rstrip("/") + path,
+        headers=_auth_headers_for(server_url), method="GET",
+    )
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _sep_download_resume(server_url: str, job_id: str, stem: str,
+                         dest: Path, total: int) -> bool:
+    """Download one stem with HTTP Range resume: if the tunnel drops
+    mid-download, continue from the bytes already on disk instead of
+    starting the ~1.4GB stem over."""
+    import time as _time
+
+    url = f"{server_url.rstrip('/')}/separate_vocals/result/{job_id}/{stem}"
+    have = dest.stat().st_size if dest.exists() else 0
+    if total and have > total:
+        dest.unlink()
+        have = 0
+    attempts = 0
+    while (not total) or have < total:
+        attempts += 1
+        if attempts > 80:
             return False
-        for stem, dest in (("vocals", out_vocals), ("no_vocals", out_bgm)):
-            dl = urllib.request.Request(
-                f"{server_url.rstrip('/')}/separate_vocals/result/{job_id}/{stem}",
-                headers=_auth_headers_for(server_url),
-                method="GET",
-            )
-            with _NO_PROXY_OPENER.open(dl, timeout=3600) as resp, open(dest, "wb") as f:
-                shutil.copyfileobj(resp, f, length=1024 * 1024)
-        ok = (
-            out_vocals.exists() and out_vocals.stat().st_size > 0
+        headers = dict(_auth_headers_for(server_url))
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=300) as resp:
+                mode = "ab" if (have and resp.status == 206) else "wb"
+                if mode == "wb":
+                    have = 0
+                with open(dest, mode) as f:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        have += len(chunk)
+        except Exception as e:
+            print(f"    [CPU Server] {stem} download interrupted ({e}); resume from {have // (1024 * 1024)} MB...")
+            _time.sleep(5)
+    return dest.exists() and (not total or dest.stat().st_size == total)
+
+
+def request_remote_separate(server_url: str, raw_audio: Path, out_vocals: Path, out_bgm: Path) -> bool:
+    """v11 hybrid: chunked/resumable Demucs on the CPU (VPS) server.
+    The v9 single 1.4GB POST died when the SSH tunnel dropped
+    mid-transfer; now the audio goes up in 32MB parts (each retried),
+    Demucs runs server-side in the background while this client polls,
+    and the stems download with Range resume. Returns False on any
+    failure so the caller falls back to local Demucs."""
+    import time as _time
+
+    try:
+        size = raw_audio.stat().st_size
+        num_parts = (size + _SEP_CHUNK_BYTES - 1) // _SEP_CHUNK_BYTES
+        print(f"  -> [CPU Server] Demucs ကို VPS မှာ လုပ်နေပါသည် (chunked upload {size // (1024 * 1024)} MB, {num_parts} parts)...")
+        start = _sep_post_form(
+            server_url, "/separate_vocals/start",
+            {"file_size": size, "num_parts": num_parts, "filename": "original_audio.wav"},
+        )
+        job_id = str(start.get("id") or "")
+        if start.get("status") != "ok" or not job_id:
+            print(f"  [CPU Server Warn] separate start failed: {start}")
+            return False
+        with open(raw_audio, "rb") as f:
+            for i in range(num_parts):
+                data = f.read(_SEP_CHUNK_BYTES)
+                ok_part = False
+                for attempt in range(4):
+                    try:
+                        r = _sep_post_form(
+                            server_url, f"/separate_vocals/chunk/{job_id}",
+                            {"index": i}, file_field="part",
+                            file_name=f"part{i}", file_bytes=data, timeout=600,
+                        )
+                        if r.get("status") == "ok" and int(r.get("received") or 0) == len(data):
+                            ok_part = True
+                            break
+                    except Exception as e:
+                        print(f"    [CPU Server] part {i + 1}/{num_parts} attempt {attempt + 1} failed ({e}); retrying...")
+                        _time.sleep(5)
+                if not ok_part:
+                    print(f"  [CPU Server Warn] upload part {i + 1} failed after retries -> local Demucs သုံးမည်")
+                    return False
+                if (i + 1) % 8 == 0 or i + 1 == num_parts:
+                    print(f"    [CPU Server] uploaded {i + 1}/{num_parts} parts")
+        _sep_post_form(server_url, f"/separate_vocals/run/{job_id}", {})
+        print(f"  -> [CPU Server] Demucs running on VPS (job {job_id[:8]}); waiting...")
+        deadline = _time.time() + 7200
+        status: dict = {}
+        while _time.time() < deadline:
+            try:
+                status = _sep_get_json(server_url, f"/separate_vocals/status/{job_id}")
+            except Exception:
+                _time.sleep(20)
+                continue
+            state = status.get("state")
+            if state == "done":
+                break
+            if state == "error":
+                print(f"  [CPU Server Warn] VPS Demucs error: {status.get('error')}")
+                return False
+            _time.sleep(20)
+        else:
+            print("  [CPU Server Warn] VPS Demucs timeout -> local Demucs သုံးမည်")
+            return False
+        ok_v = _sep_download_resume(server_url, job_id, "vocals", out_vocals, int(status.get("vocals_size") or 0))
+        ok_b = _sep_download_resume(server_url, job_id, "no_vocals", out_bgm, int(status.get("no_vocals_size") or 0))
+        ok = bool(
+            ok_v and ok_b
+            and out_vocals.exists() and out_vocals.stat().st_size > 0
             and out_bgm.exists() and out_bgm.stat().st_size > 0
         )
-        print(f"  -> [CPU Server OK] Demucs done on VPS (device={result.get('device')})")
+        if ok:
+            print(f"  -> [CPU Server OK] Demucs done on VPS (device={status.get('device')})")
         return ok
     except Exception as e:
-        print(f"  [CPU Server Warn] remote Demucs failed ({e}) -> local Demucs \u101e\u102f\u1036\u1038\u1019\u100a\u103a")
+        print(f"  [CPU Server Warn] remote Demucs failed ({e}) -> local Demucs သုံးမည်")
         return False
-
 
 
 def check_gpu_server_alive(server_url: str) -> Optional[dict]:
@@ -987,12 +1096,32 @@ def request_local_asr_transcribe(
     timeout_sec = 1500.0 if use_omni else 360.0
     if not use_omni and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
         timeout_sec = 1800.0  # v9: Paraformer on VPS CPU is slower than on the 3060
-    try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
-            if resp.status == 200:
-                return json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        print(f"  [ASR Warn] 3060 /transcribe_zh ({req_engine}) failed: {e}")
+    # v11: the VPS route rides an SSH tunnel that can drop mid-request;
+    # retry the POST a few times before giving up to the ASR fallback.
+    attempts = 1
+    if not use_omni and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
+        attempts = 3
+    import time as _time
+    for _attempt in range(attempts):
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"  [ASR Warn] 3060 /transcribe_zh ({req_engine}) failed: {e}")
+        if _attempt + 1 < attempts:
+            print(f"  [ASR Retry] attempt {_attempt + 2}/{attempts} in 15s...")
+            _time.sleep(15)
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Content-Length": str(len(payload)),
+                    **_auth_headers_for(server_url),
+                },
+                method="POST",
+            )
     return None
 
 
@@ -1073,12 +1202,32 @@ def request_local_ai_voice_analysis_raw(
     # ai_director_*_pre_cache.json, so this is one-time per video;
     # 3600s lets a long drama finish it exactly once.
     timeout_sec = 7200.0 if req_engine == "minicpm" else 3600.0
-    try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
-            if resp.status == 200:
-                return json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        print(f"  [Local AI Analyzer Warn] 3060 /analyze_vocals failed: {e}")
+    # v11: same tunnel-drop protection as ASR - one retry for the VPS
+    # route before the caller falls back to local analysis.
+    attempts = 1
+    if CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
+        attempts = 2
+    import time as _time
+    for _attempt in range(attempts):
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"  [Local AI Analyzer Warn] 3060 /analyze_vocals failed: {e}")
+        if _attempt + 1 < attempts:
+            print(f"  [Analyzer Retry] attempt {_attempt + 2}/{attempts} in 15s...")
+            _time.sleep(15)
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Content-Length": str(len(payload)),
+                    **_auth_headers_for(server_url),
+                },
+                method="POST",
+            )
     return None
 
 

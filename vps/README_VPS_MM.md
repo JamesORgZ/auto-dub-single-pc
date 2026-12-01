@@ -73,3 +73,21 @@ Dub မလုပ်ခင် PC မှာ **`3_open_vps_tunnel.bat`** ကို 
 - VPS server ကို token မပါဘဲ ဘယ်သူမှ သုံးလို့ မရဘူး (401 ပြန်တယ်)။ Token ကို ဘယ်သူ့မှ မပေးပါနဲ့၊ chat ထဲ မပို့ပါနဲ့။
 - VPS ပိတ်ထား/ဆက်သွယ် မရရင် tool က local PC server နဲ့ အရင်အတိုင်း ဆက် run မယ် (PC load တော့ ပြန် တက်မယ်)။
 - Server အခြေအနေ ကြည့်ချင်ရင် VPS မှာ: `systemctl status dub-cpu-server` / log: `journalctl -u dub-cpu-server -f`
+
+---
+
+## v11 Update (2026-12-01) — Tunnel ပြတ်/Upload ပြတ် ပြဿနာ ပြင်ပြီး
+
+v10 စမ်းတုန်းက 1.4GB upload အလယ်မှာ SSH tunnel ပြတ်ပြီး request က server ဆီ မရောက်ခဲ့ဘူး။ v11 မှာ:
+
+- **Tunnel bat က auto-reconnect ဖြစ်သွားပြီ** — tunnel ပြတ်ရင် ၅ စက္ကန့်အတွင်း သူ့အလိုလို ပြန် ချိတ်တယ် (password ပြန် ရိုက်ရနိုင်�ယ်)။ Window ကိုတော့ ဖွင့်ထားရမယ်။
+- **Demucs upload က 32MB အပိုင်းလေးတွေ ခွဲတင်တယ်** — အပိုင်း တစ်ခု ပြတ်ရင် အဲဒီ အပိုင်းပဲ ပြန် တင်တယ်၊ အစက ပြန် တင်စရာ မလိုဘူး။ Download လည်း Range resume ပါတယ်။
+- **ASR/analyze လည်း tunnel ပြတ်ရင် အလိုအလျောက် ပြန် စမ်းတယ်။**
+
+**VPS server code ကိုလည်း v11 အတွက် တစ်ခါ update လုပ်ရမယ်** (PC က auto-update ဖြစ်ပေမဲ့ VPS က manual ပဲ) — VPS SSH မှာ:
+
+```
+cd /opt/dub-server && curl -fsSL -o gpu_server.py https://raw.githubusercontent.com/JamesORgZ/auto-dub-single-pc/main/gpu_server.py && systemctl restart dub-cpu-server
+```
+
+ပြီးရင် `systemctl status dub-cpu-server` မှာ active (running) ဖြစ်တာ စစ်ပါ။

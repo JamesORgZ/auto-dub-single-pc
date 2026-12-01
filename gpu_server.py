@@ -3717,6 +3717,112 @@ async def separate_vocals_result(job_id: str, stem: str):
     return FileResponse(str(p), media_type="audio/wav", filename=f"{stem}.wav")
 
 
+
+# v11 hybrid: chunked, resumable separation upload. The v9 single POST
+# of a ~1.4GB wav died when the SSH tunnel dropped mid-transfer (the
+# request never even reached this server). Now the client sends 32MB
+# parts (each retried on the client), the server assembles them, runs
+# Demucs in a background thread, and the client polls /status and
+# downloads the stems with HTTP Range resume.
+_SEP_STATE: dict = {}
+
+
+def _sep_job_dir(job_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
+        raise HTTPException(status_code=404, detail="not found")
+    return _SEP_JOBS_DIR / job_id
+
+
+def _run_sep_job(job_id: str) -> None:
+    st = dict(_SEP_STATE.get(job_id) or {})
+    try:
+        job_dir = _SEP_JOBS_DIR / job_id
+        parts_dir = job_dir / "parts"
+        suffix = st.get("suffix") or ".wav"
+        src = job_dir / f"input{suffix}"
+        n = int(st.get("num_parts") or 0)
+        with open(src, "wb") as out:
+            for i in range(n):
+                out.write((parts_dir / f"{i:05d}.part").read_bytes())
+        if st.get("file_size") and src.stat().st_size != int(st["file_size"]):
+            raise RuntimeError("assembled size mismatch")
+        result = _separate_vocals_sync(job_id, src.read_bytes(), src.name)
+        st.update({"state": "done", "device": result.get("device")})
+        print(f"  [Separate] chunked job {job_id} done (device={st['device']})")
+    except Exception as e:
+        st.update({"state": "error", "error": str(e)[:400]})
+        print(f"  [Separate Error] chunked job {job_id}: {e}")
+    _SEP_STATE[job_id] = st
+
+
+@app.post("/separate_vocals/start")
+async def separate_vocals_start(
+    file_size: int = Form(...), num_parts: int = Form(...),
+    filename: str = Form("input.wav"),
+) -> JSONResponse:
+    if file_size < 1000 or num_parts < 1 or num_parts > 10000:
+        raise HTTPException(status_code=400, detail="bad start params")
+    job_id = uuid.uuid4().hex
+    (_SEP_JOBS_DIR / job_id / "parts").mkdir(parents=True, exist_ok=True)
+    _SEP_STATE[job_id] = {
+        "state": "uploading", "file_size": int(file_size),
+        "num_parts": int(num_parts),
+        "suffix": Path(filename or "input.wav").suffix or ".wav",
+        "device": None, "error": "",
+    }
+    return JSONResponse(content={"status": "ok", "id": job_id})
+
+
+@app.post("/separate_vocals/chunk/{job_id}")
+async def separate_vocals_chunk(
+    job_id: str, index: int = Form(...), part: UploadFile = File(...),
+) -> JSONResponse:
+    job_dir = _sep_job_dir(job_id)
+    if job_id not in _SEP_STATE:
+        raise HTTPException(status_code=404, detail="unknown job")
+    data = await part.read()
+    (job_dir / "parts" / f"{int(index):05d}.part").write_bytes(data)
+    return JSONResponse(content={"status": "ok", "received": len(data)})
+
+
+@app.post("/separate_vocals/run/{job_id}")
+async def separate_vocals_run(job_id: str) -> JSONResponse:
+    job_dir = _sep_job_dir(job_id)
+    st = _SEP_STATE.get(job_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="unknown job")
+    parts_dir = job_dir / "parts"
+    missing = [
+        i for i in range(int(st["num_parts"]))
+        if not (parts_dir / f"{i:05d}.part").exists()
+    ]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"missing parts: {missing[:10]}")
+    if st.get("state") not in ("running", "done"):
+        st["state"] = "running"
+        _SEP_STATE[job_id] = st
+        asyncio.get_running_loop().run_in_executor(None, _run_sep_job, job_id)
+    return JSONResponse(content={"status": "ok", "state": st.get("state")})
+
+
+@app.get("/separate_vocals/status/{job_id}")
+async def separate_vocals_status(job_id: str) -> JSONResponse:
+    _sep_job_dir(job_id)
+    st = _SEP_STATE.get(job_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="unknown job")
+    out = {
+        "status": "ok", "state": st.get("state"),
+        "device": st.get("device"), "error": st.get("error") or "",
+    }
+    if st.get("state") == "done":
+        stem_dir = _SEP_JOBS_DIR / job_id / "out" / "htdemucs" / "input"
+        for stem in ("vocals", "no_vocals"):
+            p = stem_dir / f"{stem}.wav"
+            out[f"{stem}_size"] = p.stat().st_size if p.exists() else 0
+    return JSONResponse(content=out)
+
+
 @app.post("/tts_voxcpm")
 async def tts_voxcpm(
     text: str = Form(...),
