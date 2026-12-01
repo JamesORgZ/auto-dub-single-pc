@@ -2,10 +2,17 @@
 setlocal
 cd /d "%~dp0"
 
-REM Fix: venv has CPU-only PyTorch (2.14.1+cpu) so ASR/TTS all run on CPU.
-REM This reinstalls the CUDA 12.4 build of PyTorch into venv.
-REM IMPORTANT: Close the GPU Server window and the main dub window first,
-REM otherwise Windows locks the torch files and the reinstall will fail.
+REM Fix v3: PyTorch and torchcodec must be a MATCHING pair.
+REM History: venv had torch 2.14.1+cpu (all CPU) -> v2 installed torch
+REM 2.6.0+cu124 (GPU worked) but the already-installed torchcodec was
+REM built for a newer torch, so its DLL failed with:
+REM   "The procedure entry point torch_get_const_data_ptr could not be
+REM    located in ... torchcodec\libtorchcodec_image.dll"
+REM pyannote-audio 4.x also requires torch>=2.8. This fix installs the
+REM matching torch + torchvision + torchaudio + torchcodec set from the
+REM CUDA 12.8 index (pip resolves a pair built for the same torch).
+REM IMPORTANT: Close the GPU Server window and the main dub window
+REM first, otherwise Windows locks the torch files and install fails.
 
 if exist "venv\Scripts\python.exe" goto venv_ok
 echo [ERROR] venv not found. Run 1_install_single_pc.bat first.
@@ -14,38 +21,40 @@ exit /b 1
 :venv_ok
 
 echo ==============================================================
-echo   GPU FIX - Reinstall PyTorch CUDA 12.4 into venv
+echo   GPU FIX v3 - Install matching PyTorch + torchcodec (CUDA)
 echo ==============================================================
 echo.
-echo [check] Current PyTorch:
-"venv\Scripts\python.exe" -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
-
+echo [check] Current state:
+"venv\Scripts\python.exe" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+"venv\Scripts\python.exe" -c "import torchcodec; print('torchcodec import OK')" 2>nul
+if errorlevel 1 goto do_install
 "venv\Scripts\python.exe" -c "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)"
 if not errorlevel 1 goto already_ok
 
+:do_install
 echo.
-echo [fix] Installing PyTorch CUDA 12.4 (about 2.5 GB, a few minutes)...
-"venv\Scripts\python.exe" -m pip install --force-reinstall torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+echo [fix] Installing matching torch / torchvision / torchaudio /
+echo       torchcodec from the CUDA 12.8 index (a few minutes)...
+"venv\Scripts\python.exe" -m pip install --force-reinstall torch torchvision torchaudio torchcodec --index-url https://download.pytorch.org/whl/cu128
 if errorlevel 1 goto install_fail
 
 echo.
 echo [check] After install:
-"venv\Scripts\python.exe" -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
-"venv\Scripts\python.exe" -c "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)"
+"venv\Scripts\python.exe" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+"venv\Scripts\python.exe" -c "import torch, torchcodec; assert torch.cuda.is_available(); print('torchcodec import OK, GPU OK')"
 if errorlevel 1 goto still_fail
 
 echo.
 echo ==============================================================
-echo   [OK] GPU is now visible to PyTorch.
+echo   [OK] GPU + torchcodec are now matched and working.
 echo   Close this window and run 2_run_single_pc.bat again.
-echo   The GPU Server should print your RTX 3060 Ti, not CPU.
 echo ==============================================================
 pause
 exit /b 0
 
 :already_ok
 echo.
-echo [OK] PyTorch already sees the GPU. Nothing to fix.
+echo [OK] GPU and torchcodec already work. Nothing to fix.
 pause
 exit /b 0
 
@@ -58,7 +67,7 @@ exit /b 1
 
 :still_fail
 echo.
-echo [ERROR] PyTorch is installed but CUDA is still not available.
-echo Send a screenshot of this window to Pip.
+echo [ERROR] Installed, but the GPU / torchcodec check still fails.
+echo Send a screenshot of this whole window to Pip.
 pause
 exit /b 1
