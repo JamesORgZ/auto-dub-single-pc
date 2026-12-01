@@ -980,9 +980,13 @@ def request_local_ai_voice_analysis_raw(
     )
 
     # v7: pyannote first run downloads the gated community-1 model
-    # (GB-scale) before diarizing; 600s was too short and every first
-    # run timed out. 1800s covers download + diarization of long audio.
-    timeout_sec = 7200.0 if req_engine == "minicpm" else 1800.0
+    # before diarizing; 600s was too short and every first run timed
+    # out. v8: the real cost is per-segment analysis on the server
+    # (YIN pitch + SenseVoice emotion for EVERY segment - a 2.3h drama
+    # has ~3400 segments and takes 20-45 min). The result is cached to
+    # ai_director_*_pre_cache.json, so this is one-time per video;
+    # 3600s lets a long drama finish it exactly once.
+    timeout_sec = 7200.0 if req_engine == "minicpm" else 3600.0
     try:
         with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
             if resp.status == 200:
