@@ -1,0 +1,68 @@
+# Auto-Dub Hybrid — VPS CPU Server တင်နည်း
+
+ရည်ရွယ်ချက်: CPU အလုပ် (Demucs / ASR / analyze) ကို VPS မှာ လုပ်ပြီး၊ GPU အလုပ် (VoxCPM2 အသံ) ကိုပဲ PC မှာ ထားမယ်။ ဒါဆို PC မှာ CPU 100% + GPU 88% တွဲ မတက်တော့ဘူး၊ power ပြတ်စရာ မရှိတော့ဘူး။
+
+Gemini ဘာသာပြန်နဲ့ TTS က PC မှာပဲ အရင်အတိုင်း — ဘာမှ ပြောင်းစရာ မလိုဘူး။
+
+---
+
+## အဆင့် ၁ — PC မှာ v9 အရင် ယူပါ
+
+`2_run_single_pc.bat` ကို တစ်ခါ run ပါ → update v9 ဆင်းလာမယ် (dub_all.py + gpu_server.py အသစ်)။ ပြီးရင် ပိတ်ထားလို့ ရတယ်။
+
+## အဆင့် ၂ — VPS မှာ installer run ပါ
+
+VPS ရဲ့ SSH terminal (IONOS panel က Web SSH သို့ PuTTY) မှာ ဒီ တစ်ကြောင်းကို paste လုပ်ပြီး Enter:
+
+```
+curl -fsSL https://raw.githubusercontent.com/JamesORgZ/auto-dub-single-pc/main/vps/install_vps.sh -o install_vps.sh && bash install_vps.sh
+```
+
+၅-၁၀ မိနစ် ကြာမယ် (Python + PyTorch CPU + model တွေ download)။
+
+## အဆင့် ၃ — HF token ထည့်ပါ (pyannote အတွက်)
+
+```
+nano /opt/dub-server/hf_token.txt
+```
+
+ပွင့်လာရင် မင်းရဲ့ HuggingFace token ကို paste → `Ctrl+O` → Enter → `Ctrl+X`။
+ပြီးရင် model ကြို down ဖို့:
+
+```
+cd /opt/dub-server && venv/bin/python predownload_models.py && systemctl restart dub-cpu-server
+```
+
+## အဆင့် ၄ — Token ကို PC မှာ ထည့်ပါ
+
+Installer အဆုံးမှာ ဒီလို ပြမယ်:
+
+```
+"cpu_server_url": "http://<VPS IP>:8000",
+"cpu_server_token": "<token အရှည်>"
+```
+
+⚠️ **အဲဒီ screen ကို screenshot မရိုက်ပါနဲ့** (token ပါတယ်)။ စာနဲ့ မှတ်ပြီး PC က `dub_config.json` ကို Notepad နဲ့ ဖွင့်၊ အပေါ် ၂ ကြောင်းကို `{` နောက်မှာ ကော်မာ မှန်အောင် ထည့်ပြီး save ပါ။
+
+## အဆင့် ၅ — Firewall ဖွင့်ပါ
+
+IONOS panel → Servers → Firewall Policies → **TCP 8000** ကို Allow ထည့်ပါ။
+
+## အဆင့် ၆ — စမ်းပါ
+
+1. Browser မှာ `http://<VPS IP>:8000/health` ဖွင့်ကြည့် → `{"status":"ok",...}` မြင်ရင် VPS server အဆင်သင့်။
+2. PC မှာ `2_run_single_pc.bat` run ပြီး `test 1.mp4` စမ်းပါ။ ဒါတွေ မြင်ရမယ်:
+   - `[CPU Server ON] ... (VPS) -> ASR/analyze/Demucs ကို VPS မှာ လုပ်မည်`
+   - `[CPU Server] Demucs ကို VPS မှာ လုပ်နေပါသည် (upload ... MB)...`
+   - `[CPU Server OK] Demucs done on VPS`
+3. PC Task Manager မှာ CPU က အရင်လို 100% အကြာကြီး မတက်တော့ဘူး ဆိုတာ စစ်ပါ။
+
+---
+
+## မှတ်ချက်တွေ
+
+- VPS မှာ Demucs က CPU နဲ့ မို့ နှေးတယ် — video အရှည် ၂ နာရီကျော် ဆို Demucs ၁-၂ နာရီ၊ ASR ~၁၀-၁၅ မိနစ်၊ analyze ~၂၀-၄၅ မိနစ် ကြာနိုင်တယ်။ VPS က 24/7 မို့ နောက်ကွယ် run ထားရင် ပြဿနာ မဟုတ်ဘူး။ Cache စနစ် အရင်အတိုင်းပဲ — ပြီးသား အဆင့် ပြန် မလုပ်ဘူး။
+- Upload: video တစ်ခုကို Demucs အတွက် အသံ file (~1.4GB အထိ) တစ်ခါ တင်ရတယ်၊ ASR/analyze အတွက် 16k vocals (~270MB) တင်ရတယ်။ အင်တာနက် နှေးရင် ဒီအဆင့်တွေ စောင့်ရမယ်။
+- VPS server ကို token မပါဘဲ ဘယ်သူမှ သုံးလို့ မရဘူး (401 ပြန်တယ်)။ Token ကို ဘယ်သူ့မှ မပေးပါနဲ့၊ chat ထဲ မပို့ပါနဲ့။
+- VPS ပိတ်ထား/ဆက်သွယ် မရရင် tool က local PC server နဲ့ အရင်အတိုင်း ဆက် run မယ် (PC load တော့ ပြန် တက်မယ်)။
+- Server အခြေအနေ ကြည့်ချင်ရင် VPS မှာ: `systemctl status dub-cpu-server` / log: `journalctl -u dub-cpu-server -f`

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -25,7 +26,7 @@ if not hasattr(torchaudio, "list_audio_backends"):
 import torch.nn.functional as F
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 
 # ======================== WINDOWS CUDA/CUDNN DLL PATH FIX ========================
@@ -65,7 +66,11 @@ def register_nvidia_dll_paths() -> None:
 
 register_nvidia_dll_paths()
 
-from voxcpm import VoxCPM
+try:
+    from voxcpm import VoxCPM
+except Exception as _vox_err:  # v9: CPU-only VPS build serves no TTS
+    VoxCPM = None  # type: ignore[assignment]
+    print(f"[VoxCPM Warn] voxcpm import skipped (TTS unavailable here): {_vox_err}")
 
 try:
     from visual_speaker import VisualActiveSpeakerDirector
@@ -75,7 +80,7 @@ except Exception as _vis_err:
 
 # ======================== SERVER CONFIG ========================
 HOST = "0.0.0.0"
-PORT = 8000
+PORT = int(os.environ.get("DUB_SERVER_PORT", "8000"))
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCAL_MODEL_DIR = BASE_DIR / "VoxCPM2"
@@ -2598,6 +2603,19 @@ else:
 
 app = FastAPI(title="VoxCPM2 + MiniCPM-o 4.5 Direct Omni ASR + Pyannote Community-1 GPU Server")
 
+# v9 hybrid: optional shared-token auth. When DUB_SERVER_TOKEN is set
+# (VPS deployment), every endpoint except /health requires the
+# X-Dub-Token header. Unset (local PC) = no auth, exactly as before.
+_SERVER_TOKEN = os.environ.get("DUB_SERVER_TOKEN", "").strip()
+
+
+@app.middleware("http")
+async def _token_auth(request, call_next):
+    if _SERVER_TOKEN and request.url.path != "/health":
+        if request.headers.get("x-dub-token") != _SERVER_TOKEN:
+            return JSONResponse(status_code=401, content={"detail": "invalid or missing X-Dub-Token"})
+    return await call_next(request)
+
 
 # ======================== SYNC WORKERS ========================
 def _transcribe_omni_minicpm_sync(
@@ -3406,6 +3424,8 @@ def _run_voxcpm_sync(
     allow_style_hint: bool,
     is_inner_monologue: bool = False,
 ) -> bytes:
+    if VoxCPM is None:
+        raise RuntimeError("VoxCPM is unavailable on this server (CPU-only VPS build).")
     hint = style_hint.strip() if style_hint else ""
     clauses = _split_text_short_clauses(clean_text, VOXCPM_MAX_CLAUSE_CHARS)
     if not clauses:
@@ -3635,6 +3655,66 @@ async def analyze_vocals(
         traceback.print_exc()
         print(f"[Analyze Error] {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# v9 hybrid: vocal separation served by the CPU (VPS) server. dub_all
+# uploads the extracted audio once; Demucs runs here so the PC never
+# carries the Demucs CPU+GPU load. Stems are fetched via the result
+# endpoint below.
+_SEP_JOBS_DIR = BASE_DIR / "sep_jobs"
+
+
+def _separate_vocals_sync(job_id: str, audio_bytes: bytes, filename: str) -> dict:
+    import subprocess
+
+    job_dir = _SEP_JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    suffix = Path(filename or "input.wav").suffix or ".wav"
+    src = job_dir / f"input{suffix}"
+    src.write_bytes(audio_bytes)
+    out_dir = job_dir / "out"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    cmd = [
+        sys.executable, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
+        "-d", device, "-o", str(out_dir), str(src),
+    ]
+    print(f"  [Separate] Demucs ({device}) job {job_id} ...")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"demucs failed: {(r.stderr or r.stdout)[-800:]}")
+    stem_dir = out_dir / "htdemucs" / "input"
+    vocals = stem_dir / "vocals.wav"
+    no_vocals = stem_dir / "no_vocals.wav"
+    if not vocals.exists() or not no_vocals.exists():
+        raise FileNotFoundError(f"demucs outputs missing in {stem_dir}")
+    print(f"  [Separate] job {job_id} done: vocals={vocals.stat().st_size} bg={no_vocals.stat().st_size}")
+    return {"status": "ok", "id": job_id, "device": device}
+
+
+@app.post("/separate_vocals")
+async def separate_vocals(audio: UploadFile = File(...)) -> JSONResponse:
+    data = await audio.read()
+    if len(data) < 1000:
+        raise HTTPException(status_code=400, detail="audio is empty or too small.")
+    job_id = uuid.uuid4().hex
+    try:
+        result = await asyncio.to_thread(
+            _separate_vocals_sync, job_id, data, audio.filename or "input.wav"
+        )
+        return JSONResponse(content=result)
+    except Exception as e:
+        print(f"[Separate Error] {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/separate_vocals/result/{job_id}/{stem}")
+async def separate_vocals_result(job_id: str, stem: str):
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id or "") or stem not in ("vocals", "no_vocals"):
+        raise HTTPException(status_code=404, detail="not found")
+    p = _SEP_JOBS_DIR / job_id / "out" / "htdemucs" / "input" / f"{stem}.wav"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(str(p), media_type="audio/wav", filename=f"{stem}.wav")
 
 
 @app.post("/tts_voxcpm")

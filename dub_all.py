@@ -64,6 +64,8 @@ CROSS_LINE_CONT_MAX_GAP_SEC = 1.15
 MAIN_DUB_ENGINE: Literal["voxcpm", "edge"] = "voxcpm"
 USE_GPU_SERVER = True
 GPU_SERVER_URL = "http://127.0.0.1:8000"
+CPU_SERVER_URL = ""  # v9 hybrid: VPS CPU server for ASR/analyze/Demucs ("" = all local)
+CPU_SERVER_TOKEN = ""
 
 VOXCPM_CFG_VALUE = 1.65
 VOXCPM_STEPS = 15
@@ -129,6 +131,7 @@ def load_runtime_config() -> None:
     """app.py မှ သိမ်းထားသော dub_config.json Setting များကို အလိုအလျောက် ဖတ်ယူခြင်း"""
     global ASR_ENGINE, DIARIZER_ENGINE, HF_TOKEN, MAIN_DUB_ENGINE, USE_GPU_SERVER
     global GPU_SERVER_URL, VOXCPM_CFG_VALUE, VOXCPM_STEPS, VOXCPM_BASE_SPEED
+    global CPU_SERVER_URL, CPU_SERVER_TOKEN
     global USE_VOICE_REFS_FOR_VOXCPM, AUTO_EXTRACT_DRAMA_VOICE_REFS, ENABLE_EMOTION_ACTING, ENABLE_VOXCPM_EMOTION_HINT
     global ENABLE_GEMINI_TIMING_FIT, AUTO_SHORTEN_LONG_LINES_WITH_GEMINI
     global EXPORT_NEON_HIGH_ASS, AUTO_SELECT_PRO, SKIP_IF_ALL_OUTPUT_EXISTS
@@ -150,6 +153,8 @@ def load_runtime_config() -> None:
         MAIN_DUB_ENGINE = cfg.get("main_dub_engine", MAIN_DUB_ENGINE)
         USE_GPU_SERVER = bool(cfg.get("use_gpu_server", USE_GPU_SERVER))
         GPU_SERVER_URL = str(cfg.get("gpu_server_url", GPU_SERVER_URL)).strip()
+        CPU_SERVER_URL = str(cfg.get("cpu_server_url", CPU_SERVER_URL)).strip()
+        CPU_SERVER_TOKEN = str(cfg.get("cpu_server_token", CPU_SERVER_TOKEN)).strip()
         VOXCPM_CFG_VALUE = float(cfg.get("voxcpm_cfg_value", VOXCPM_CFG_VALUE))
         VOXCPM_STEPS = int(cfg.get("voxcpm_steps", VOXCPM_STEPS))
         VOXCPM_BASE_SPEED = float(cfg.get("voxcpm_base_speed", VOXCPM_BASE_SPEED))
@@ -737,6 +742,83 @@ def parse_translated_chunk_locked_to_asr(
 # ======================== GPU SERVER CLIENT (NO PROXY) ========================
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+_CPU_ROUTE_CACHE: dict = {"url": None}
+
+
+def _auth_headers_for(server_url: str) -> dict:
+    """v9 hybrid: the VPS CPU server (when a token is configured there)
+    requires an X-Dub-Token header; the local GPU server never does."""
+    if CPU_SERVER_TOKEN and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
+        return {"X-Dub-Token": CPU_SERVER_TOKEN}
+    return {}
+
+
+def cpu_route_url() -> str:
+    """v9 hybrid: ASR / analyze / Demucs go to the VPS CPU server when
+    cpu_server_url is set in dub_config.json (MiniCPM stays local - it
+    needs the GPU). If the CPU server is configured but unreachable,
+    fall back to the local GPU server so a VPS outage never blocks a
+    dub (the PC just carries the load for that run, as before)."""
+    if not CPU_SERVER_URL:
+        return GPU_SERVER_URL
+    if _CPU_ROUTE_CACHE["url"] is None:
+        if check_gpu_server_alive(CPU_SERVER_URL):
+            print(f"  [CPU Server ON] {CPU_SERVER_URL} (VPS) -> ASR/analyze/Demucs \u1000\u102d\u102f VPS \u1019\u103e\u102c \u101c\u102f\u1015\u103a\u1019\u100a\u103a")
+            _CPU_ROUTE_CACHE["url"] = CPU_SERVER_URL
+        else:
+            print(f"  [CPU Server OFF] {CPU_SERVER_URL} \u1006\u1000\u103a\u101e\u103d\u101a\u103a \u1019\u101b -> local GPU server \u1015\u1032 \u101e\u102f\u1036\u1038\u1019\u100a\u103a (PC load \u1010\u1000\u103a\u1014\u102d\u102f\u1004\u103a\u101e\u100a\u103a)")
+            _CPU_ROUTE_CACHE["url"] = GPU_SERVER_URL
+    return _CPU_ROUTE_CACHE["url"]
+
+
+def request_remote_separate(server_url: str, raw_audio: Path, out_vocals: Path, out_bgm: Path) -> bool:
+    """v9 hybrid: run Demucs on the CPU (VPS) server instead of locally.
+    Uploads the extracted audio once, then downloads vocals + no_vocals
+    into the caller's cache paths. Returns False on any failure so the
+    caller falls back to local Demucs."""
+    try:
+        url = server_url.rstrip("/") + "/separate_vocals"
+        boundary = f"----SepBoundary{uuid.uuid4().hex}"
+        body = io.BytesIO()
+        body.write(f"--{boundary}\r\n".encode("utf-8"))
+        body.write(b'Content-Disposition: form-data; name="audio"; filename="original_audio.wav"\r\n')
+        body.write(b"Content-Type: audio/wav\r\n\r\n")
+        body.write(raw_audio.read_bytes())
+        body.write(b"\r\n")
+        body.write(f"--{boundary}--\r\n".encode("utf-8"))
+        payload = body.getvalue()
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(payload)),
+        }
+        headers.update(_auth_headers_for(server_url))
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        print(f"  -> [CPU Server] Demucs \u1000\u102d\u102f VPS \u1019\u103e\u102c \u101c\u102f\u1015\u103a\u1014\u1031\u1015\u102b\u101e\u100a\u103a (upload {len(payload) // (1024 * 1024)} MB)...")
+        with _NO_PROXY_OPENER.open(req, timeout=10800) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+        job_id = str(result.get("id") or "")
+        if result.get("status") != "ok" or not job_id:
+            print(f"  [CPU Server Warn] separate failed: {result}")
+            return False
+        for stem, dest in (("vocals", out_vocals), ("no_vocals", out_bgm)):
+            dl = urllib.request.Request(
+                f"{server_url.rstrip('/')}/separate_vocals/result/{job_id}/{stem}",
+                headers=_auth_headers_for(server_url),
+                method="GET",
+            )
+            with _NO_PROXY_OPENER.open(dl, timeout=3600) as resp, open(dest, "wb") as f:
+                shutil.copyfileobj(resp, f, length=1024 * 1024)
+        ok = (
+            out_vocals.exists() and out_vocals.stat().st_size > 0
+            and out_bgm.exists() and out_bgm.stat().st_size > 0
+        )
+        print(f"  -> [CPU Server OK] Demucs done on VPS (device={result.get('device')})")
+        return ok
+    except Exception as e:
+        print(f"  [CPU Server Warn] remote Demucs failed ({e}) -> local Demucs \u101e\u102f\u1036\u1038\u1019\u100a\u103a")
+        return False
+
+
 
 def check_gpu_server_alive(server_url: str) -> Optional[dict]:
     if not USE_GPU_SERVER or not server_url.strip():
@@ -897,11 +979,14 @@ def request_local_asr_transcribe(
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Content-Length": str(len(payload)),
+            **_auth_headers_for(server_url),
         },
         method="POST",
     )
 
     timeout_sec = 1500.0 if use_omni else 360.0
+    if not use_omni and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
+        timeout_sec = 1800.0  # v9: Paraformer on VPS CPU is slower than on the 3060
     try:
         with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
             if resp.status == 200:
@@ -975,6 +1060,7 @@ def request_local_ai_voice_analysis_raw(
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Content-Length": str(len(payload)),
+            **_auth_headers_for(server_url),
         },
         method="POST",
     )
@@ -1052,7 +1138,7 @@ def enrich_zh_segments_with_gpu_director(
             for s in zh_segments
         ]
         analysis = request_local_ai_voice_analysis_raw(
-            GPU_SERVER_URL, vocals_path, seg_payload, work_dir, hw, video_path=video_path
+            (GPU_SERVER_URL if DIARIZER_ENGINE == "minicpm" else cpu_route_url()), vocals_path, seg_payload, work_dir, hw, video_path=video_path
         )
         if analysis and analysis.get("status") == "ok":
             cache_file.write_text(
@@ -1684,7 +1770,7 @@ def apply_local_ai_casting_and_acting(
             for l in lines
         ]
         analysis = request_local_ai_voice_analysis_raw(
-            GPU_SERVER_URL, vocals_path, seg_payload, work_dir, hw, video_path=video_path
+            (GPU_SERVER_URL if DIARIZER_ENGINE == "minicpm" else cpu_route_url()), vocals_path, seg_payload, work_dir, hw, video_path=video_path
         )
         if analysis and analysis.get("status") == "ok":
             cache_file.write_text(
@@ -3264,6 +3350,12 @@ def extract_and_remove_vocals(
 
         if SKIP_VOCAL_REMOVE:
             shutil.copyfile(raw_audio, cached_bgm)
+        elif (
+            CPU_SERVER_URL
+            and cpu_route_url() == CPU_SERVER_URL
+            and request_remote_separate(CPU_SERVER_URL, raw_audio, cached_vocals, cached_bgm)
+        ):
+            pass  # v9: Demucs done on the VPS CPU server; cache paths filled
         else:
             if hw.demucs_device == "cuda":
                 request_gpu_server_free_vram(GPU_SERVER_URL)
@@ -3410,7 +3502,7 @@ async def get_dialogue_lines(
                 )
             w_res = await asyncio.to_thread(
                 request_local_asr_transcribe,
-                GPU_SERVER_URL,
+                GPU_SERVER_URL if ASR_ENGINE == "minicpm" else cpu_route_url(),
                 vocals_path,
                 work_dir,
                 hw,

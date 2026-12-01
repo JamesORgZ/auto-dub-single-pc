@@ -1,0 +1,15 @@
+[Unit]
+Description=Auto-Dub CPU Server (ASR / analyze / Demucs) - hybrid VPS mode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/dub-server
+EnvironmentFile=/opt/dub-server/server.env
+ExecStart=/opt/dub-server/venv/bin/python gpu_server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
