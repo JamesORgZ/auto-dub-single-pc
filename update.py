@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import urllib.request
 import zipfile
 
@@ -80,7 +81,9 @@ def main():
     migrate_hf_token()
     cur = local_version()
     try:
-        remote = int(_get(RAW_VERSION).decode().strip() or 0)
+        # Cache-buster: raw.githubusercontent.com CDN can serve a stale
+        # version.txt for several minutes after a push.
+        remote = int(_get(f"{RAW_VERSION}?t={int(time.time())}").decode().strip() or 0)
     except Exception:
         print(f"[update] check skipped (offline?) - current version {cur}")
         return 0
