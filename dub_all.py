@@ -979,7 +979,10 @@ def request_local_ai_voice_analysis_raw(
         method="POST",
     )
 
-    timeout_sec = 7200.0 if req_engine == "minicpm" else 600.0
+    # v7: pyannote first run downloads the gated community-1 model
+    # (GB-scale) before diarizing; 600s was too short and every first
+    # run timed out. 1800s covers download + diarization of long audio.
+    timeout_sec = 7200.0 if req_engine == "minicpm" else 1800.0
     try:
         with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
             if resp.status == 200:
@@ -2303,6 +2306,25 @@ async def _read_latest_gemini_reply(page, response_selectors: list[str]) -> str:
     return best_text
 
 
+async def _dismiss_gemini_overlays(page) -> None:
+    """v7: Gemini's Angular overlay backdrops (open menus/dialogs) can
+    cover the prompt box and make Playwright clicks time out with
+    'cdk-overlay-backdrop intercepts pointer events' - that killed a
+    production run at chunk 3. Press Escape and click any visible
+    backdrop to clear the overlay before interacting."""
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        pass
+    try:
+        backdrop = page.locator(".cdk-overlay-backdrop").first
+        if await backdrop.count() > 0 and await backdrop.is_visible():
+            await backdrop.click(timeout=1500)
+            await asyncio.sleep(0.4)
+    except Exception:
+        pass
+
+
 async def _send_prompt_and_get_reply(
     page,
     prompt_text: str,
@@ -2318,7 +2340,15 @@ async def _send_prompt_and_get_reply(
     prev_reply = await _read_latest_gemini_reply(page, response_selectors)
 
     box = await _find_prompt_box(page)
-    await box.click()
+    await _dismiss_gemini_overlays(page)
+    try:
+        await box.click(timeout=6000)
+    except Exception:
+        await _dismiss_gemini_overlays(page)
+        try:
+            await box.click(timeout=6000)
+        except Exception:
+            await box.evaluate("el => el.focus()")
     await box.fill(prompt_text)
     await asyncio.sleep(0.6)
 
@@ -2677,9 +2707,20 @@ async def translate_zh_segments_via_gemini_web(
                     next_after_chunk=next_after,
                     prev_context_lines=all_lines[-5:] if all_lines else None,
                 )
-                raw_reply = await _send_prompt_and_get_reply(
-                    page, prompt, wait_for_upload=False
-                )
+                try:
+                    raw_reply = await _send_prompt_and_get_reply(
+                        page, prompt, wait_for_upload=False
+                    )
+                except Exception as e:
+                    print(
+                        f"  -> [Chunk Retry] Chunk {c_idx}/{len(chunks)} send failed ({e}); "
+                        "clearing overlays and retrying once..."
+                    )
+                    await _dismiss_gemini_overlays(page)
+                    await asyncio.sleep(3)
+                    raw_reply = await _send_prompt_and_get_reply(
+                        page, prompt, wait_for_upload=False
+                    )
                 chunk_lines = parse_translated_chunk_locked_to_asr(raw_reply, chunk)
                 chunk_lines = await _auto_shorten_overlong_chunk(
                     page, chunk_lines, chunk, next_after
