@@ -388,7 +388,7 @@ def _resample_mono_16k(audio: np.ndarray, src_sr: int) -> np.ndarray:
 
 
 # ======================== PITCH (F0), SNR & VOICE-REF PURITY ========================
-def _estimate_pitch_detailed_hz(
+def _estimate_pitch_detailed_hz_cpu(
     seg_16k: np.ndarray, sr: int = 16000
 ) -> dict[str, Any]:
     """
@@ -497,6 +497,145 @@ def _estimate_pitch_detailed_hz(
         "male_frame_ratio": float(np.mean(arr < 160.0)),
         "female_frame_ratio": float(np.mean(arr > 195.0)),
     }
+
+
+
+def _estimate_pitch_detailed_hz_gpu(
+    seg_16k: np.ndarray, sr: int = 16000
+) -> dict[str, Any]:
+    """v12: torch/CUDA version of the YIN pitch analyzer below - the
+    identical CMNDF algorithm and thresholds, but every frame's FFT
+    runs in one batched GPU call instead of a per-frame numpy loop.
+    The tau search and aggregation are the original logic verbatim."""
+    empty = {
+        "med_f0": None,
+        "iqr_hz": 999.0,
+        "p25_hz": None,
+        "p75_hz": None,
+        "n_voiced": 0,
+        "male_frame_ratio": 0.0,
+        "female_frame_ratio": 0.0,
+    }
+    if seg_16k.size < int(0.12 * sr):
+        return empty
+
+    frame_len = int(0.045 * sr)
+    hop = int(0.015 * sr)
+    if seg_16k.size < frame_len:
+        return empty
+    n_frames = 1 + (seg_16k.size - frame_len) // hop
+    if n_frames <= 0:
+        return empty
+
+    min_lag = max(2, int(sr / 390.0))
+    max_lag = min(frame_len // 2, int(sr / 70.0))
+    w_len = frame_len - max_lag
+    if w_len < min_lag:
+        return empty
+
+    n_fft = 1
+    while n_fft < frame_len * 2:
+        n_fft *= 2
+
+    step = max(1, n_frames // 160)
+    starts = np.arange(0, n_frames, step)
+    fidx = starts[:, None] * hop + np.arange(frame_len)[None, :]
+    frames_np = seg_16k[fidx].astype(np.float32)
+
+    dev = torch.device("cuda")
+    frames = torch.from_numpy(frames_np).to(dev)
+    frames = frames - frames.mean(dim=1, keepdim=True)
+    rms = torch.sqrt(torch.mean(frames * frames, dim=1))
+    frames = frames[rms >= 0.012]
+    if frames.shape[0] == 0:
+        return empty
+
+    x0 = frames[:, :w_len]
+    sq = (frames * frames).double()
+    csq = torch.cat(
+        [
+            torch.zeros((frames.shape[0], 1), dtype=torch.float64, device=dev),
+            torch.cumsum(sq, dim=1),
+        ],
+        dim=1,
+    )
+    e1 = csq[:, w_len]
+    e2 = csq[:, w_len : w_len + max_lag + 1] - csq[:, : max_lag + 1]
+
+    fx = torch.fft.rfft(frames, n=n_fft)
+    fx0 = torch.fft.rfft(x0, n=n_fft)
+    corr = torch.fft.irfft(fx * torch.conj(fx0), n=n_fft)[:, : max_lag + 1].double()
+
+    d = torch.clamp(e1[:, None] + e2 - 2.0 * corr, min=0.0)
+    d[:, 0] = 0.0
+    taus_t = torch.arange(1, max_lag + 1, dtype=torch.float64, device=dev)
+    running_sum = torch.cumsum(d[:, 1:], dim=1)
+    cmndf = torch.ones_like(d)
+    cmndf[:, 1:] = torch.where(
+        running_sum > 1e-10,
+        d[:, 1:] * taus_t / torch.clamp(running_sum, min=1e-300),
+        torch.ones_like(running_sum),
+    )
+    cm = cmndf.cpu().numpy()
+
+    f0_vals: list[float] = []
+    for row in cm:
+        tau = -1
+        for t_i in range(min_lag, max_lag):
+            if row[t_i] < 0.15:
+                while t_i + 1 < max_lag and row[t_i + 1] < row[t_i]:
+                    t_i += 1
+                tau = t_i
+                break
+
+        if tau == -1:
+            sub = row[min_lag : max_lag + 1]
+            best_i = int(np.argmin(sub))
+            if float(sub[best_i]) < 0.25:
+                tau = min_lag + best_i
+
+        if tau > 0:
+            if min_lag < tau < max_lag:
+                y0, y1, y2 = row[tau - 1], row[tau], row[tau + 1]
+                denom = 2.0 * (2.0 * y1 - y2 - y0)
+                tau_exact = tau + (y0 - y2) / denom if abs(denom) > 1e-10 else float(tau)
+            else:
+                tau_exact = float(tau)
+            if tau_exact > 0.0:
+                f0 = float(sr) / tau_exact
+                if 72.0 <= f0 <= 385.0:
+                    f0_vals.append(f0)
+
+    if len(f0_vals) < 2:
+        empty["n_voiced"] = len(f0_vals)
+        return empty
+
+    arr = np.asarray(f0_vals, dtype=np.float32)
+    med = float(np.median(arr))
+    p25 = float(np.percentile(arr, 25))
+    p75 = float(np.percentile(arr, 75))
+    return {
+        "med_f0": med,
+        "iqr_hz": float(p75 - p25),
+        "p25_hz": p25,
+        "p75_hz": p75,
+        "n_voiced": int(arr.size),
+        "male_frame_ratio": float(np.mean(arr < 160.0)),
+        "female_frame_ratio": float(np.mean(arr > 195.0)),
+    }
+
+
+def _estimate_pitch_detailed_hz(
+    seg_16k: np.ndarray, sr: int = 16000
+) -> dict[str, Any]:
+    """v12 dispatcher: GPU YIN when CUDA is available, the original
+    numpy implementation otherwise (and on any GPU error)."""
+    if torch.cuda.is_available():
+        try:
+            return _estimate_pitch_detailed_hz_gpu(seg_16k, sr)
+        except Exception:
+            pass
+    return _estimate_pitch_detailed_hz_cpu(seg_16k, sr)
 
 
 def _estimate_pitch_stats_hz(seg_16k: np.ndarray, sr: int = 16000) -> tuple[Optional[float], float]:
@@ -2535,6 +2674,69 @@ class LocalVoiceAnalyzer:
         return "NEUTRAL", ""
 
 
+
+    def extract_emotions_batch(self, wav_paths: list[str]) -> list[tuple[str, str]]:
+        """v12: SenseVoice emotion for many segments per generate()
+        call (GPU-batched) instead of one call per segment - the
+        per-call overhead was most of analyze's 20-45 min. Falls back
+        to per-item calls for any chunk that fails or miscounts."""
+        out: list[tuple[str, str]] = []
+        if self.emo_model is None:
+            return [("NEUTRAL", "")] * len(wav_paths)
+        batch = 32
+        for s in range(0, len(wav_paths), batch):
+            chunk = wav_paths[s : s + batch]
+            try:
+                res = self.emo_model.generate(
+                    input=chunk,
+                    language="zh",
+                    use_itn=False,
+                    disable_pbar=True,
+                )
+                if not isinstance(res, list) or len(res) != len(chunk):
+                    raise RuntimeError("batch result count mismatch")
+                for item in res:
+                    raw_txt = str(item.get("text", ""))
+                    m_emo = _SENSEVOICE_EMOTION_RE.search(raw_txt)
+                    m_ev = _SENSEVOICE_EVENT_RE.search(raw_txt)
+                    out.append((
+                        m_emo.group(1) if m_emo else "NEUTRAL",
+                        m_ev.group(1) if m_ev else "",
+                    ))
+            except Exception as e:
+                print(f"  [SenseVoice Batch Warn] {e} -> per-item fallback")
+                for p in chunk:
+                    out.append(self.extract_emotion(p))
+        return out
+
+    def extract_embeddings_batch(self, wav_paths: list[str]) -> list[Optional[np.ndarray]]:
+        """v12: CAM++ speaker embeddings batched like
+        extract_emotions_batch, with the same per-item fallback."""
+        out: list[Optional[np.ndarray]] = []
+        if self.spk_model is None:
+            return [None] * len(wav_paths)
+        batch = 32
+        for s in range(0, len(wav_paths), batch):
+            chunk = wav_paths[s : s + batch]
+            try:
+                res = self.spk_model.generate(input=chunk, disable_pbar=True)
+                if not isinstance(res, list) or len(res) != len(chunk):
+                    raise RuntimeError("batch result count mismatch")
+                for item in res:
+                    emb = item.get("spk_embedding")
+                    if emb is not None:
+                        if hasattr(emb, "detach"):
+                            emb = emb.detach().float().cpu().numpy()
+                        out.append(np.asarray(emb, dtype=np.float32).reshape(-1))
+                    else:
+                        out.append(None)
+            except Exception as e:
+                print(f"  [CAM++ Batch Warn] {e} -> per-item fallback")
+                for p in chunk:
+                    out.append(self.extract_embedding(p))
+        return out
+
+
 # ======================== BOOTSTRAP SERVER ========================
 disable_windows_quick_edit()
 
@@ -3092,19 +3294,30 @@ def _analyze_vocals_sync(
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
+            # v12: write the segment clips first, then run SenseVoice
+            # (+ CAM++ when needed) in GPU batches of 32 instead of
+            # one generate() call per segment. Same inputs, same
+            # outputs - just far fewer per-call overheads.
+            seg_wav_paths: dict[int, str] = {}
             for idx, clip in enumerate(seg_clips):
                 if ai_ok and clip.size >= int(0.30 * 16000):
                     c_save = clip[: int(12.0 * 16000)]
                     seg_wav = tmp_dir / f"seg_{idx:04d}.wav"
                     sf.write(str(seg_wav), c_save, 16000, subtype="PCM_16")
-                    if need_campplus:
-                        seg_embeddings.append(_ANALYZER.extract_embedding(str(seg_wav)))
-                    else:
-                        seg_embeddings.append(None)
-                    emo_list.append(_ANALYZER.extract_emotion(str(seg_wav)))
-                else:
-                    seg_embeddings.append(None)
-                    emo_list.append(("NEUTRAL", ""))
+                    seg_wav_paths[idx] = str(seg_wav)
+            emo_map: dict[int, tuple[str, str]] = {}
+            emb_map: dict[int, Optional[np.ndarray]] = {}
+            if seg_wav_paths:
+                ordered_idx = sorted(seg_wav_paths)
+                ordered_paths = [seg_wav_paths[k] for k in ordered_idx]
+                emos = _ANALYZER.extract_emotions_batch(ordered_paths)
+                emo_map = {k: emos[j] for j, k in enumerate(ordered_idx)}
+                if need_campplus:
+                    embs = _ANALYZER.extract_embeddings_batch(ordered_paths)
+                    emb_map = {k: embs[j] for j, k in enumerate(ordered_idx)}
+            for idx in range(len(seg_clips)):
+                seg_embeddings.append(emb_map.get(idx) if need_campplus else None)
+                emo_list.append(emo_map.get(idx, ("NEUTRAL", "")))
 
             visual_res = None
             if _VISUAL_DIRECTOR is not None and video_bytes and len(video_bytes) > 1000:
