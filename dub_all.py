@@ -1076,6 +1076,67 @@ def _ensure_visual_proxy_video(
     return None
 
 
+class _ProgressReader(io.BytesIO):
+    """v14: BytesIO that prints upload progress while urllib streams
+    it - a 176-268MB POST to the VPS used to look completely frozen."""
+
+    def __init__(self, data: bytes, label: str):
+        super().__init__(data)
+        import time as _time
+
+        self._time = _time
+        self._total = len(data)
+        self._label = label
+        self._sent = 0
+        self._last_print = 0.0
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = super().read(n)
+        if chunk:
+            self._sent += len(chunk)
+            now = self._time.time()
+            if now - self._last_print >= 2.0 or self._sent >= self._total:
+                self._last_print = now
+                pct = (self._sent * 100 // self._total) if self._total else 100
+                print(f"    [{self._label} Upload] {self._sent // (1024 * 1024)}/{self._total // (1024 * 1024)} MB ({pct}%)")
+        return chunk
+
+
+def _start_remote_watcher(server_url: str, kind: str):
+    """v14: while a long VPS request runs, print live progress so the
+    dub window never sits silent: analyze polls the server's progress
+    endpoint (phase + segments done/total), ASR prints elapsed time.
+    Returns an Event the caller sets when the request finishes."""
+    import threading
+    import time as _time
+
+    stop = threading.Event()
+    if not (CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/")):
+        return stop
+
+    def _run() -> None:
+        t0 = _time.time()
+        last = ""
+        while not stop.wait(10):
+            el = int(_time.time() - t0)
+            line = ""
+            if kind == "analyze":
+                try:
+                    p = _sep_get_json(server_url, "/analyze_vocals/progress", timeout=8)
+                    if p.get("active"):
+                        line = f"    [VPS Analyze] {p.get('phase')} {p.get('done')}/{p.get('total')} ({p.get('pct')}%) | {el}s"
+                except Exception:
+                    line = ""
+            if not line:
+                line = f"    [VPS {kind}] processing... {el}s elapsed"
+            if line != last:
+                print(line)
+                last = line
+
+    threading.Thread(target=_run, daemon=True).start()
+    return stop
+
+
 def request_local_asr_transcribe(
     server_url: str,
     vocals_wav: Path,
@@ -1133,7 +1194,7 @@ def request_local_asr_transcribe(
     payload = body.getvalue()
     req = urllib.request.Request(
         url,
-        data=payload,
+        data=_ProgressReader(payload, "ASR"),
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Content-Length": str(len(payload)),
@@ -1147,6 +1208,7 @@ def request_local_asr_transcribe(
         timeout_sec = 1800.0  # v9: Paraformer on VPS CPU is slower than on the 3060
     # v11: the VPS route rides an SSH tunnel that can drop mid-request;
     # retry the POST a few times before giving up to the ASR fallback.
+    _watch_stop = _start_remote_watcher(server_url, "asr")
     attempts = 1
     if not use_omni and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
         attempts = 3
@@ -1155,6 +1217,7 @@ def request_local_asr_transcribe(
         try:
             with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
                 if resp.status == 200:
+                    _watch_stop.set()
                     return json.loads(resp.read().decode("utf-8"))
         except Exception as e:
             print(f"  [ASR Warn] 3060 /transcribe_zh ({req_engine}) failed: {e}")
@@ -1163,7 +1226,7 @@ def request_local_asr_transcribe(
             _time.sleep(15)
             req = urllib.request.Request(
                 url,
-                data=payload,
+                data=_ProgressReader(payload, "ASR"),
                 headers={
                     "Content-Type": f"multipart/form-data; boundary={boundary}",
                     "Content-Length": str(len(payload)),
@@ -1171,6 +1234,7 @@ def request_local_asr_transcribe(
                 },
                 method="POST",
             )
+    _watch_stop.set()
     return None
 
 
@@ -1234,7 +1298,7 @@ def request_local_ai_voice_analysis_raw(
     payload = body.getvalue()
     req = urllib.request.Request(
         url,
-        data=payload,
+        data=_ProgressReader(payload, "Analyze"),
         headers={
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Content-Length": str(len(payload)),
@@ -1253,6 +1317,7 @@ def request_local_ai_voice_analysis_raw(
     timeout_sec = 7200.0 if req_engine == "minicpm" else 3600.0
     # v11: same tunnel-drop protection as ASR - one retry for the VPS
     # route before the caller falls back to local analysis.
+    _watch_stop = _start_remote_watcher(server_url, "analyze")
     attempts = 1
     if CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
         attempts = 2
@@ -1261,6 +1326,7 @@ def request_local_ai_voice_analysis_raw(
         try:
             with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
                 if resp.status == 200:
+                    _watch_stop.set()
                     return json.loads(resp.read().decode("utf-8"))
         except Exception as e:
             print(f"  [Local AI Analyzer Warn] 3060 /analyze_vocals failed: {e}")
@@ -1269,7 +1335,7 @@ def request_local_ai_voice_analysis_raw(
             _time.sleep(15)
             req = urllib.request.Request(
                 url,
-                data=payload,
+                data=_ProgressReader(payload, "Analyze"),
                 headers={
                     "Content-Type": f"multipart/form-data; boundary={boundary}",
                     "Content-Length": str(len(payload)),
@@ -1277,6 +1343,7 @@ def request_local_ai_voice_analysis_raw(
                 },
                 method="POST",
             )
+    _watch_stop.set()
     return None
 
 

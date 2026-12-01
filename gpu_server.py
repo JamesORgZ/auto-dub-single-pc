@@ -2683,6 +2683,7 @@ class LocalVoiceAnalyzer:
         out: list[tuple[str, str]] = []
         if self.emo_model is None:
             return [("NEUTRAL", "")] * len(wav_paths)
+        _ANALYZE_PROGRESS.update({"phase": "emotion", "done": 0, "total": len(wav_paths)})
         batch = 32
         for s in range(0, len(wav_paths), batch):
             chunk = wav_paths[s : s + batch]
@@ -2707,6 +2708,7 @@ class LocalVoiceAnalyzer:
                 print(f"  [SenseVoice Batch Warn] {e} -> per-item fallback")
                 for p in chunk:
                     out.append(self.extract_emotion(p))
+            _ANALYZE_PROGRESS["done"] = int(_ANALYZE_PROGRESS.get("done") or 0) + len(chunk)
         return out
 
     def extract_embeddings_batch(self, wav_paths: list[str]) -> list[Optional[np.ndarray]]:
@@ -2715,6 +2717,7 @@ class LocalVoiceAnalyzer:
         out: list[Optional[np.ndarray]] = []
         if self.spk_model is None:
             return [None] * len(wav_paths)
+        _ANALYZE_PROGRESS.update({"phase": "speaker", "done": 0, "total": len(wav_paths)})
         batch = 32
         for s in range(0, len(wav_paths), batch):
             chunk = wav_paths[s : s + batch]
@@ -2734,6 +2737,7 @@ class LocalVoiceAnalyzer:
                 print(f"  [CAM++ Batch Warn] {e} -> per-item fallback")
                 for p in chunk:
                     out.append(self.extract_embedding(p))
+            _ANALYZE_PROGRESS["done"] = int(_ANALYZE_PROGRESS.get("done") or 0) + len(chunk)
         return out
 
 
@@ -3217,6 +3221,11 @@ def _analyze_with_minicpm_sync(
     }
 
 
+# v14: live progress of the currently running analyze job; dub_all
+# polls it so the user watches VPS work instead of a frozen window.
+_ANALYZE_PROGRESS: dict = {"active": False, "phase": "", "done": 0, "total": 0}
+
+
 def _analyze_vocals_sync(
     vocals_bytes: bytes,
     segments: list[dict],
@@ -3241,7 +3250,11 @@ def _analyze_vocals_sync(
         db_list: list[float] = []
         durs: list[float] = []
         seg_clips: list[np.ndarray] = []
-        for seg in segments:
+        _ANALYZE_PROGRESS.update(
+            {"active": True, "phase": "pitch", "done": 0, "total": len(segments)}
+        )
+        for _seg_i, seg in enumerate(segments):
+            _ANALYZE_PROGRESS["done"] = _seg_i + 1
             s_sec = max(0.0, float(seg.get("start_sec", 0.0)))
             e_sec = max(s_sec + 0.1, float(seg.get("end_sec", s_sec + 1.0)))
             durs.append(e_sec - s_sec)
@@ -3254,6 +3267,7 @@ def _analyze_vocals_sync(
             f0_list.append(p_det["med_f0"])
             db_list.append(_measure_active_db(clip, 16000))
 
+        _ANALYZE_PROGRESS.update({"phase": "diarize"})
         # Run lightweight Pyannote turn check first so overlap info is available for BOTH MiniCPM and Pyannote
         pyannote_cids, pyannote_spks, pyannote_turns = _PYANNOTE.diarize_segments(
             mono_16k,
@@ -3825,6 +3839,14 @@ async def transcribe_zh(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/analyze_vocals/progress")
+async def analyze_vocals_progress() -> JSONResponse:
+    p = dict(_ANALYZE_PROGRESS)
+    total = int(p.get("total") or 0)
+    p["pct"] = int(int(p.get("done") or 0) * 100 / total) if total else 0
+    return JSONResponse(content={"status": "ok", **p})
+
+
 @app.post("/analyze_vocals")
 async def analyze_vocals(
     vocals_audio: UploadFile = File(...),
@@ -3868,6 +3890,8 @@ async def analyze_vocals(
         traceback.print_exc()
         print(f"[Analyze Error] {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _ANALYZE_PROGRESS["active"] = False
 
 
 # v9 hybrid: vocal separation served by the CPU (VPS) server. dub_all
