@@ -42,15 +42,22 @@ Installer အဆုံးမှာ ဒီလို ပြမယ်:
 "cpu_server_token": "<token အရှည်>"
 ```
 
-⚠️ **အဲဒီ screen ကို screenshot မရိုက်ပါနဲ့** (token ပါတယ်)။ စာနဲ့ မှတ်ပြီး PC က `dub_config.json` ကို Notepad နဲ့ ဖွင့်၊ အပေါ် ၂ ကြောင်းကို `{` နောက်မှာ ကော်မာ မှန်အောင် ထည့်ပြီး save ပါ။
+⚠️ **အဲဒီ screen ကို screenshot မရိုက်ပါနဲ့** (token ပါတယ်)။ Token ကို စာနဲ့ မှတ်ပြီး PC က `dub_config.json` ကို Notepad နဲ့ ဖွင့်၊ ဒီ ၂ ကြောင်းကို `{` နောက်မှာ ကော်မာ မှန်အောင် ထည့်ပြီး save ပါ (URL က အောက်က tunnel အတွက် localhost ပုံစံ — installer ပြတဲ့ IP URL ကို မသုံးပါနဲ့):
 
-## အဆင့် ၅ — Firewall ဖွင့်ပါ
+```json
+"cpu_server_url": "http://127.0.0.1:18000",
+"cpu_server_token": "<installer ပြတဲ့ token>"
+```
 
-IONOS panel → Servers → Firewall Policies → **TCP 8000** ကို Allow ထည့်ပါ။
+## အဆင့် ၅ — Firewall အစား SSH Tunnel သုံးပါ
+
+IONOS panel firewall က save ခွင့် မပေးတဲ့ ပြဿနာ (Forbidden: Permission denied) ရှိလို့ panel ကို မသုံးတော့ဘူး။ အစား **SSH tunnel** သုံးမယ် — port 22 က ပွင့်ပြီးသားမို့ အဲဒီ လမ်းကြောင်းကနေ VPS server ဆီ ချိတ်တာ၊ port 8000 ကို အပြင်မှာ ဖွင့်စရာတောင် မလိုဘူး (ပို လုံခြုံတယ်)။
+
+Dub မလုပ်ခင် PC မှာ **`3_open_vps_tunnel.bat`** ကို run ပါ → VPS root password ရိုက်ပါ → **အဲဒီ window ကို dub ပြီးတဲ့ အထိ ဖွင့်ထားပါ** (ပိတ်လိုက်ရင် ချိတ်ဆက်မှု ပြတ်မယ်)။ Tunnel ပြတ်သွားရင် bat ကို ပြန် run ရုံပဲ။
 
 ## အဆင့် ၆ — စမ်းပါ
 
-1. Browser မှာ `http://<VPS IP>:8000/health` ဖွင့်ကြည့် → `{"status":"ok",...}` မြင်ရင် VPS server အဆင်သင့်။
+1. Tunnel window ဖွင့်ထားရင်း Browser မှာ `http://127.0.0.1:18000/health` ဖွင့်ကြည့် → `{"status":"ok",...}` မြင်ရင် VPS server နဲ့ ချိတ်မိပြီ။
 2. PC မှာ `2_run_single_pc.bat` run ပြီး `test 1.mp4` စမ်းပါ။ ဒါတွေ မြင်ရမယ်:
    - `[CPU Server ON] ... (VPS) -> ASR/analyze/Demucs ကို VPS မှာ လုပ်မည်`
    - `[CPU Server] Demucs ကို VPS မှာ လုပ်နေပါသည် (upload ... MB)...`
