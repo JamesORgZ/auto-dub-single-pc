@@ -98,7 +98,7 @@ GEMINI_URL = "https://gemini.google.com/app"
 GEMINI_WEB_PROMPT = (
     "Generate the Burmese dubbing SRT for this video strictly following your instructions."
 )
-MAX_WAIT_SECONDS = 300
+MAX_WAIT_SECONDS = 600
 AUTO_SELECT_PRO = False
 
 SKIP_IF_ALL_OUTPUT_EXISTS = True
@@ -2254,6 +2254,38 @@ async def _is_gemini_generating(page) -> bool:
 
 
 async def _read_latest_gemini_reply(page, response_selectors: list[str]) -> str:
+    # Strategy 1 (v5): JS evaluation. Gemini's current UI renders the reply
+    # inside <model-response>; read the LAST response element's full text
+    # directly from the DOM (locator inner_text missed it in production,
+    # returning a frozen 656-char fragment while the real reply was
+    # complete on screen).
+    try:
+        js_txt = await page.evaluate(
+            """() => {
+                const sels = [
+                    'model-response message-content',
+                    'model-response',
+                    'message-content',
+                    '.model-response-text',
+                    '.markdown-main-panel',
+                    '.markdown'
+                ];
+                let best = '';
+                for (const sel of sels) {
+                    const els = document.querySelectorAll(sel);
+                    for (let i = els.length - 1; i >= 0; i--) {
+                        const t = (els[i].innerText || '').trim();
+                        if (t.length > best.length) { best = t; break; }
+                    }
+                }
+                return best;
+            }"""
+        )
+        if js_txt and len(str(js_txt).strip()) > 0:
+            return str(js_txt).strip()
+    except Exception:
+        pass
+    # Strategy 2: original locator path.
     best_text = ""
     for sel in response_selectors:
         loc = page.locator(sel)
@@ -2332,9 +2364,16 @@ async def _send_prompt_and_get_reply(
         if current_text and current_text != prev_reply and (
             "-->" in current_text or "|" in current_text or len(current_text) > 35
         ):
-            if current_text == last_text and not generating:
+            if current_text == last_text:
                 stable_ticks += 1
-                if stable_ticks >= 3:
+                # v5: accept a stable reply after 3 ticks when Gemini says
+                # it stopped, OR after 10 stable ticks even if the Stop
+                # button check false-positives (it did in production: the
+                # full reply sat on screen while status read generating...
+                # for the whole 300s window).
+                if stable_ticks >= 3 and not generating:
+                    return current_text
+                if stable_ticks >= 10:
                     return current_text
             else:
                 last_text = current_text
@@ -2342,8 +2381,9 @@ async def _send_prompt_and_get_reply(
 
         if int(elapsed) % 15 == 0 and elapsed >= 15:
             status = "generating..." if generating else "waiting..."
+            preview = " ".join((current_text or "")[:80].split())
             print(
-                f"  -> Waiting for Gemini Web reply... ({int(elapsed)}s | {status} | {len(current_text)} chars)"
+                f"  -> Waiting for Gemini Web reply... ({int(elapsed)}s | {status} | {len(current_text)} chars | {preview})"
             )
 
         if elapsed >= MAX_WAIT_SECONDS and not generating:
@@ -2357,6 +2397,14 @@ async def _send_prompt_and_get_reply(
     manual_text = await _read_latest_gemini_reply(page, response_selectors)
     if manual_text and manual_text != prev_reply:
         return manual_text
+    # v5: dump the page HTML so the reply-extraction mismatch can be
+    # diagnosed exactly instead of guessed from screenshots.
+    try:
+        dbg = BASE_DIR / "gemini_debug_last.html"
+        dbg.write_text(await page.content(), encoding="utf-8", errors="ignore")
+        print(f"  [Debug] Saved Gemini page HTML to {dbg} - send this file to Pip if it still fails.")
+    except Exception:
+        pass
     raise TimeoutError("Gemini Web response timed out.")
 
 
