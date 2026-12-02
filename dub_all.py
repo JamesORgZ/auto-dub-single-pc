@@ -2662,6 +2662,8 @@ async def _ensure_pro_model(page) -> None:
             "button:has-text('Fast')",
             "button:has-text('Flash')",
             "button:has-text('Thinking')",
+            "button:has-text('Neon')",
+            "button[aria-label*='model' i]",
             "button:has-text('自动')",
             "button:has-text('快速')",
         ]:
@@ -2868,7 +2870,7 @@ async def _dismiss_gemini_overlays(page) -> None:
         pass
 
 
-async def _start_fresh_gemini_chat(page) -> None:
+async def _start_fresh_gemini_chat(page):
     """v32: begin from a clean conversation. The persistent profile
     can restore the last-open (long, personal) chat, and Gemini
     errors out ("Sorry, something went wrong") when a big prompt
@@ -2885,8 +2887,26 @@ async def _start_fresh_gemini_chat(page) -> None:
                     break
             except Exception:
                 continue
+        # v33: verify - a truly fresh chat has no model responses
+        # yet. If we are still inside a restored old conversation,
+        # move to a clean tab in the same (signed-in) context.
+        try:
+            n_resp = await page.locator("model-response").count()
+        except Exception:
+            n_resp = 0
+        if n_resp == 0:
+            return page
+        print("  -> [Gemini] Restored old chat detected - opening a clean tab...")
+        new_page = await page.context.new_page()
+        await new_page.goto(GEMINI_URL, wait_until="domcontentloaded")
+        await asyncio.sleep(1.5)
+        try:
+            await page.close()
+        except Exception:
+            pass
+        return new_page
     except Exception:
-        pass
+        return page
 
 
 async def _send_prompt_and_get_reply(
@@ -2966,8 +2986,13 @@ async def _send_prompt_and_get_reply(
             # passed the length check and got "parsed" as a reply,
             # killing the whole video. Raise instead - the chunk
             # loop's retry resends the prompt.
-            if "something went wrong" in current_text.lower():
-                raise RuntimeError(f"Gemini Web error reply: {current_text[:120]}")
+            _low = current_text.lower()
+            if (
+                "something went wrong" in _low
+                or "having a hard time fulfilling your request" in _low
+                or "can i help you with something else" in _low
+            ):
+                raise RuntimeError(f"Gemini Web error/deflection reply: {current_text[:120]}")
             # v6: stability by signature (length + first 200 chars), not
             # exact equality - Gemini's UI re-renders the reply node and
             # tiny trailing diffs kept resetting the v5 exact-match check,
@@ -3264,8 +3289,8 @@ async def translate_zh_segments_via_gemini_web(
                 )
                 input("  Press Enter when Gemini chat is ready...")
 
+            page = await _start_fresh_gemini_chat(page)
             await _ensure_pro_model(page)
-            await _start_fresh_gemini_chat(page)
 
             for c_idx, chunk in enumerate(chunks, start=1):
                 next_after = chunks[c_idx][0] if c_idx < len(chunks) else None
@@ -3294,7 +3319,7 @@ async def translate_zh_segments_via_gemini_web(
                         )
                         await _dismiss_gemini_overlays(page)
                         if attempt == 2:
-                            await _start_fresh_gemini_chat(page)
+                            page = await _start_fresh_gemini_chat(page)
                         await asyncio.sleep(3)
                 if chunk_lines is None:
                     raise last_err or RuntimeError("Gemini chunk failed")
