@@ -2973,6 +2973,8 @@ async def _send_prompt_and_get_reply(
     last_text = ""
     last_sig = None
     stable_ticks = 0
+    last_len = -1
+    len_ticks = 0
     elapsed = 0.0
     hard_limit = MAX_WAIT_SECONDS + 300
     poll_sec = 1.5 if not wait_for_upload else 3.0
@@ -3007,7 +3009,7 @@ async def _send_prompt_and_get_reply(
             # tiny trailing diffs kept resetting the v5 exact-match check,
             # so a finished reply was never accepted. The generating flag
             # is no longer part of acceptance (it false-positived before).
-            sig = (len(current_text), current_text[:200])
+            sig = (len(current_text), " ".join(current_text.split())[:200])
             if sig == last_sig:
                 stable_ticks += 1
                 if stable_ticks >= 3:
@@ -3016,6 +3018,20 @@ async def _send_prompt_and_get_reply(
                 last_sig = sig
                 last_text = current_text
                 stable_ticks = 0
+            # v36: length-stability path. A long reply's innerText can
+            # flap inside its first 200 chars (UI re-renders / collapse
+            # states) while the reply is actually complete - the sig
+            # check then never fires and the tool waited 400s+ at a
+            # frozen 4720 chars while the translation sat finished on
+            # screen. If the length is stable and Gemini is no longer
+            # generating, the reply is done.
+            if len(current_text) == last_len:
+                len_ticks += 1
+            else:
+                last_len = len(current_text)
+                len_ticks = 0
+            if len_ticks >= 6 and not generating:
+                return current_text
 
         if int(elapsed) % 15 == 0 and elapsed >= 15:
             status = "generating..." if generating else "waiting..."
