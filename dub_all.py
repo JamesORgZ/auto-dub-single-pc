@@ -960,6 +960,8 @@ def request_remote_separate(server_url: str, raw_audio: Path, out_vocals: Path, 
         print(f"  -> [CPU Server] Demucs running on VPS (job {job_id[:8]}); waiting...")
         deadline = _time.time() + 7200
         status: dict = {}
+        _job_t0 = _time.time()
+        _last_beat = 0.0
         while _time.time() < deadline:
             try:
                 status = _sep_get_json(server_url, f"/separate_vocals/status/{job_id}")
@@ -972,6 +974,12 @@ def request_remote_separate(server_url: str, raw_audio: Path, out_vocals: Path, 
             if state == "error":
                 print(f"  [CPU Server Warn] VPS Demucs error: {status.get('error')}")
                 return False
+            # v25: heartbeat - 30+ min of silence while the VPS ran
+            # Demucs read as "stuck" from the PC side. Demucs reports
+            # no % of its own, so elapsed time is the honest signal.
+            if _time.time() - _last_beat >= 60:
+                _last_beat = _time.time()
+                print(f"    [CPU Server] Demucs on VPS... {int(_time.time() - _job_t0)}s elapsed (state: {state})")
             _time.sleep(20)
         else:
             print("  [CPU Server Warn] VPS Demucs timeout -> local Demucs သုံးမည်")
