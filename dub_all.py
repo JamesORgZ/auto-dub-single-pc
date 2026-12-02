@@ -2650,56 +2650,51 @@ async def _find_prompt_box(page):
     raise RuntimeError("Gemini prompt box not found.")
 
 
-async def _ensure_pro_model(page) -> None:
+async def _ensure_auto_model(page) -> None:
+    """v37: James asked for speed - select Gemini's Auto model (it
+    adapts per prompt) instead of forcing the top Neon/Pro tier.
+    The AUTO_SELECT_PRO config flag still gates whether we switch
+    at all (name kept so existing dub_config.json files still work)."""
     if not AUTO_SELECT_PRO:
         return
+    switcher_selectors = [
+        "button:has-text('Neon')",
+        "button:has-text('Hydrogen')",
+        "button:has-text('Pro')",
+        "button:has-text('Flash')",
+        "button:has-text('Auto')",
+        "button:has-text('Thinking')",
+        "button[aria-label*='model' i]",
+        "button[aria-label*='Model' i]",
+    ]
     try:
-        switcher = None
-        for sel in [
-            "button[data-test-id='bard-mode-menu-button']",
-            "bard-mode-switcher button",
-            "button:has-text('Auto')",
-            "button:has-text('Fast')",
-            "button:has-text('Flash')",
-            "button:has-text('Thinking')",
-            "button:has-text('Neon')",
-            "button[aria-label*='model' i]",
-            "button:has-text('自动')",
-            "button:has-text('快速')",
-        ]:
-            loc = page.locator(sel).last
+        for sel in switcher_selectors:
+            loc = page.locator(sel).first
             if await loc.count() > 0 and await loc.is_visible():
                 txt = (await loc.inner_text()).strip()
-                if any(k in txt.lower() for k in ("pro", "neon", "deeper")):
-                    print(f"  -> Gemini model is already top tier ({txt}).")
+                if "auto" in txt.lower():
+                    print(f"  -> Gemini model is already Auto ({txt}).")
                     return
-                switcher = loc
+                await loc.click()
+                await asyncio.sleep(1.0)
                 break
-
-        if not switcher:
+        else:
             return
+    except Exception:
+        return
 
-        await switcher.click(timeout=2000)
-        await asyncio.sleep(0.8)
-
+    try:
         for opt_sel in [
-            "[role='menuitem']:has-text('Deeper analysis')",
-            "[role='menuitem']:has-text('Neon')",
-            "[role='option']:has-text('Deeper analysis')",
-            "[role='option']:has-text('Neon')",
-            "button:has-text('Deeper analysis')",
-            "[role='menuitem']:has-text('Pro')",
-            "[role='option']:has-text('Pro')",
-            "button:has-text('Pro')",
+            "[role='menuitem']:has-text('Auto')",
+            "[role='option']:has-text('Auto')",
+            "button:has-text('Auto')",
         ]:
             opt = page.locator(opt_sel).first
             if await opt.count() > 0 and await opt.is_visible():
-                await opt.click(timeout=2000)
-                await asyncio.sleep(0.8)
-                print("  -> Switched Gemini model to top tier!")
+                await opt.click()
+                print("  -> Switched Gemini model to Auto (fast mode).")
+                await asyncio.sleep(0.5)
                 return
-
-        await page.keyboard.press("Escape")
     except Exception:
         pass
 
@@ -3315,7 +3310,7 @@ async def translate_zh_segments_via_gemini_web(
                 input("  Press Enter when Gemini chat is ready...")
 
             page = await _start_fresh_gemini_chat(page)
-            await _ensure_pro_model(page)
+            await _ensure_auto_model(page)
 
             async def _get_chunk_lines(sub_chunk, next_after, prev_lines, tag):
                 nonlocal page
@@ -3422,7 +3417,7 @@ async def fetch_script_via_gemini_web(
                 )
                 input("  Press Enter when Gemini chat is ready...")
 
-            await _ensure_pro_model(page)
+            await _ensure_auto_model(page)
             await _upload_video_to_gemini_web(page, small_video_path)
             raw_reply = await _send_prompt_and_get_reply(
                 page, GEMINI_WEB_PROMPT, wait_for_upload=True
