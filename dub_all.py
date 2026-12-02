@@ -1137,6 +1137,101 @@ def _start_remote_watcher(server_url: str, kind: str):
     return stop
 
 
+class _JobUnsupported(Exception):
+    """Raised when the remote server has no v15 ASR job endpoints yet
+    (404 on start) so the caller falls back to the synchronous POST."""
+
+
+def _request_remote_asr_job(
+    server_url: str,
+    vocals_16k: Path,
+    req_engine: str,
+    language: str,
+    beam_size: int,
+) -> Optional[dict]:
+    """v15: ASR on the VPS as a job - chunked upload (per-part retry),
+    background transcription with NO total timeout, status polling,
+    then the result JSON. Replaces the synchronous POST on the VPS
+    route, whose 1800s client timeout killed every long-drama ASR."""
+    import time as _time
+    import urllib.error as _urlerr
+
+    try:
+        size = vocals_16k.stat().st_size
+        num_parts = (size + _SEP_CHUNK_BYTES - 1) // _SEP_CHUNK_BYTES
+        print(f"  -> [CPU Server] ASR job upload (chunked): {size // (1024 * 1024)} MB in {num_parts} parts...")
+        try:
+            start = _sep_post_form(
+                server_url, "/transcribe_zh/start",
+                {"file_size": size, "num_parts": num_parts},
+            )
+        except _urlerr.HTTPError as e:
+            if e.code == 404:
+                raise _JobUnsupported()
+            raise
+        job_id = str(start.get("id") or "")
+        if start.get("status") != "ok" or not job_id:
+            print(f"  [ASR Warn] job start failed: {start}")
+            return None
+        with open(vocals_16k, "rb") as f:
+            for i in range(num_parts):
+                data = f.read(_SEP_CHUNK_BYTES)
+                ok_part = False
+                for attempt in range(4):
+                    try:
+                        r = _sep_post_form(
+                            server_url, f"/transcribe_zh/chunk/{job_id}",
+                            {"index": i}, file_field="part",
+                            file_name=f"part{i}", file_bytes=data, timeout=600,
+                        )
+                        if r.get("status") == "ok" and int(r.get("received") or 0) == len(data):
+                            ok_part = True
+                            break
+                    except Exception as e:
+                        print(f"    [ASR Upload] part {i + 1}/{num_parts} attempt {attempt + 1} failed ({e}); retrying...")
+                        _time.sleep(5)
+                if not ok_part:
+                    print(f"  [ASR Warn] upload part {i + 1} failed after retries")
+                    return None
+                print(f"    [ASR Upload] {i + 1}/{num_parts} parts ({(i + 1) * 100 // num_parts}%)")
+        _sep_post_form(
+            server_url, f"/transcribe_zh/run/{job_id}",
+            {
+                "language": language, "beam_size": beam_size,
+                "asr_engine": req_engine, "hf_token": HF_TOKEN,
+            },
+        )
+        print(f"  -> [CPU Server] ASR running on VPS (job {job_id[:8]}); waiting...")
+        t0 = _time.time()
+        deadline = t0 + 14400
+        last_print = 0.0
+        while _time.time() < deadline:
+            try:
+                st = _sep_get_json(server_url, f"/transcribe_zh/status/{job_id}", timeout=15)
+            except Exception:
+                _time.sleep(15)
+                continue
+            state = st.get("state")
+            if state == "done":
+                res = _sep_get_json(server_url, f"/transcribe_zh/result/{job_id}", timeout=120)
+                print(f"  -> [CPU Server OK] ASR done on VPS ({int(_time.time() - t0)}s)")
+                return res
+            if state == "error":
+                print(f"  [ASR Warn] VPS ASR error: {st.get('error')}")
+                return None
+            if _time.time() - last_print >= 30:
+                last_print = _time.time()
+                print(f"    [VPS ASR] processing... {int(_time.time() - t0)}s elapsed")
+            _time.sleep(15)
+        print("  [ASR Warn] VPS ASR job timeout (4h)")
+        return None
+    except _JobUnsupported:
+        raise
+    except Exception as e:
+        print(f"  [ASR Warn] remote ASR job failed: {e}")
+        return None
+
+
 def request_local_asr_transcribe(
     server_url: str,
     vocals_wav: Path,
@@ -1157,6 +1252,16 @@ def request_local_asr_transcribe(
     proxy_video: Optional[Path] = None
     if use_omni and video_path is not None:
         proxy_video = _ensure_visual_proxy_video(video_path, work_dir, hw)
+
+    # v15: VPS route uses the job flow (chunked upload + polling, no
+    # total timeout). Old server without job endpoints -> sync POST.
+    if not use_omni and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
+        try:
+            return _request_remote_asr_job(
+                server_url, vocals_16k, req_engine, language, beam_size
+            )
+        except _JobUnsupported:
+            print("  [ASR] VPS server job endpoints not updated yet -> sync POST")
 
     url = server_url.rstrip("/") + "/transcribe_zh"
     boundary = f"----AsrBoundary{uuid.uuid4().hex}"

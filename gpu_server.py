@@ -4060,6 +4060,127 @@ async def separate_vocals_status(job_id: str) -> JSONResponse:
     return JSONResponse(content=out)
 
 
+
+# v15: job-based ASR for the VPS route. A 2.3h drama is a 255MB
+# upload plus 30+ min of CPU Paraformer - the synchronous
+# /transcribe_zh POST died on the client's 1800s timeout and every
+# retry restarted from zero. Chunked upload + background job +
+# polling removes the total-time limit entirely.
+_ASR_JOBS_DIR = BASE_DIR / "asr_jobs"
+_ASR_STATE: dict = {}
+
+
+def _asr_job_dir(job_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
+        raise HTTPException(status_code=404, detail="not found")
+    return _ASR_JOBS_DIR / job_id
+
+
+def _run_asr_job(job_id: str) -> None:
+    st = dict(_ASR_STATE.get(job_id) or {})
+    try:
+        job_dir = _ASR_JOBS_DIR / job_id
+        parts_dir = job_dir / "parts"
+        src = job_dir / "vocals_16k.wav"
+        n = int(st.get("num_parts") or 0)
+        with open(src, "wb") as out:
+            for i in range(n):
+                out.write((parts_dir / f"{i:05d}.part").read_bytes())
+        if st.get("file_size") and src.stat().st_size != int(st["file_size"]):
+            raise RuntimeError("assembled size mismatch")
+        result = _transcribe_zh_sync(
+            src.read_bytes(),
+            st.get("language") or "zh",
+            int(st.get("beam_size") or 5),
+            st.get("asr_engine") or "paraformer",
+            None,
+            st.get("hf_token") or "",
+        )
+        st.update({"state": "done", "result": result})
+        print(f"  [ASR Job] {job_id} done")
+    except Exception as e:
+        st.update({"state": "error", "error": str(e)[:400]})
+        print(f"  [ASR Job Error] {job_id}: {e}")
+    _ASR_STATE[job_id] = st
+
+
+@app.post("/transcribe_zh/start")
+async def transcribe_zh_start(
+    file_size: int = Form(...), num_parts: int = Form(...),
+) -> JSONResponse:
+    if file_size < 1000 or num_parts < 1 or num_parts > 10000:
+        raise HTTPException(status_code=400, detail="bad start params")
+    job_id = uuid.uuid4().hex
+    (_ASR_JOBS_DIR / job_id / "parts").mkdir(parents=True, exist_ok=True)
+    _ASR_STATE[job_id] = {
+        "state": "uploading", "file_size": int(file_size),
+        "num_parts": int(num_parts), "error": "",
+    }
+    return JSONResponse(content={"status": "ok", "id": job_id})
+
+
+@app.post("/transcribe_zh/chunk/{job_id}")
+async def transcribe_zh_chunk(
+    job_id: str, index: int = Form(...), part: UploadFile = File(...),
+) -> JSONResponse:
+    job_dir = _asr_job_dir(job_id)
+    if job_id not in _ASR_STATE:
+        raise HTTPException(status_code=404, detail="unknown job")
+    data = await part.read()
+    (job_dir / "parts" / f"{int(index):05d}.part").write_bytes(data)
+    return JSONResponse(content={"status": "ok", "received": len(data)})
+
+
+@app.post("/transcribe_zh/run/{job_id}")
+async def transcribe_zh_run(
+    job_id: str,
+    language: str = Form("zh"),
+    beam_size: int = Form(5),
+    asr_engine: str = Form("paraformer"),
+    hf_token: str = Form(""),
+) -> JSONResponse:
+    job_dir = _asr_job_dir(job_id)
+    st = _ASR_STATE.get(job_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="unknown job")
+    parts_dir = job_dir / "parts"
+    missing = [
+        i for i in range(int(st["num_parts"]))
+        if not (parts_dir / f"{i:05d}.part").exists()
+    ]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"missing parts: {missing[:10]}")
+    if st.get("state") not in ("running", "done"):
+        st.update({
+            "state": "running", "language": language,
+            "beam_size": int(beam_size), "asr_engine": asr_engine,
+            "hf_token": hf_token,
+        })
+        _ASR_STATE[job_id] = st
+        asyncio.get_running_loop().run_in_executor(None, _run_asr_job, job_id)
+    return JSONResponse(content={"status": "ok", "state": st.get("state")})
+
+
+@app.get("/transcribe_zh/status/{job_id}")
+async def transcribe_zh_status(job_id: str) -> JSONResponse:
+    _asr_job_dir(job_id)
+    st = _ASR_STATE.get(job_id)
+    if st is None:
+        raise HTTPException(status_code=404, detail="unknown job")
+    return JSONResponse(content={
+        "status": "ok", "state": st.get("state"), "error": st.get("error") or "",
+    })
+
+
+@app.get("/transcribe_zh/result/{job_id}")
+async def transcribe_zh_result(job_id: str) -> JSONResponse:
+    _asr_job_dir(job_id)
+    st = _ASR_STATE.get(job_id)
+    if st is None or st.get("state") != "done":
+        raise HTTPException(status_code=409, detail="not done")
+    return JSONResponse(content=st.get("result") or {})
+
+
 @app.post("/tts_voxcpm")
 async def tts_voxcpm(
     text: str = Form(...),
