@@ -3,6 +3,13 @@ import hashlib
 import io
 import json
 import os
+
+# v28: keep this process (and children it spawns, e.g. the local
+# Demucs CLI) off the all-core CPU profile - heavy stages belong on
+# the GPU. Set before numpy/torch load their thread pools.
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_v, "4")
+
 import re
 import shutil
 import subprocess
@@ -68,6 +75,8 @@ CPU_SERVER_URL = ""  # v9 hybrid: VPS CPU server for ASR/analyze/Demucs ("" = al
 CPU_SERVER_TOKEN = ""
 CPU_SERVER_SSH = ""  # v13: SSH target for the auto-tunnel (e.g. "root@66.179.242.94"); "" = no auto-tunnel
 ASR_ON_CPU_SERVER = False  # v16: ASR stays on the local GPU by default (James's choice 2026-12-02); "asr_on_cpu_server": true in dub_config.json sends ASR to the VPS job flow instead
+DEMUCS_ON_CPU_SERVER = False  # v28: Demucs is ~10x faster on the local GPU (~5 min vs ~55 min for 1h of audio); "demucs_on_cpu_server": true sends it to the VPS instead
+ANALYZE_ON_CPU_SERVER = False  # v28: analyze (pyannote/pitch/emotion) is GPU work locally (v12 batching); "analyze_on_cpu_server": true sends it to the VPS instead
 
 VOXCPM_CFG_VALUE = 1.65
 VOXCPM_STEPS = 15
@@ -134,6 +143,7 @@ def load_runtime_config() -> None:
     global ASR_ENGINE, DIARIZER_ENGINE, HF_TOKEN, MAIN_DUB_ENGINE, USE_GPU_SERVER
     global GPU_SERVER_URL, VOXCPM_CFG_VALUE, VOXCPM_STEPS, VOXCPM_BASE_SPEED
     global CPU_SERVER_URL, CPU_SERVER_TOKEN, CPU_SERVER_SSH, ASR_ON_CPU_SERVER
+    global DEMUCS_ON_CPU_SERVER, ANALYZE_ON_CPU_SERVER
     global USE_VOICE_REFS_FOR_VOXCPM, AUTO_EXTRACT_DRAMA_VOICE_REFS, ENABLE_EMOTION_ACTING, ENABLE_VOXCPM_EMOTION_HINT
     global ENABLE_GEMINI_TIMING_FIT, AUTO_SHORTEN_LONG_LINES_WITH_GEMINI
     global EXPORT_NEON_HIGH_ASS, AUTO_SELECT_PRO, SKIP_IF_ALL_OUTPUT_EXISTS
@@ -159,6 +169,8 @@ def load_runtime_config() -> None:
         CPU_SERVER_TOKEN = str(cfg.get("cpu_server_token", CPU_SERVER_TOKEN)).strip()
         CPU_SERVER_SSH = str(cfg.get("cpu_server_ssh", CPU_SERVER_SSH)).strip()
         ASR_ON_CPU_SERVER = bool(cfg.get("asr_on_cpu_server", ASR_ON_CPU_SERVER))
+        DEMUCS_ON_CPU_SERVER = bool(cfg.get("demucs_on_cpu_server", DEMUCS_ON_CPU_SERVER))
+        ANALYZE_ON_CPU_SERVER = bool(cfg.get("analyze_on_cpu_server", ANALYZE_ON_CPU_SERVER))
         VOXCPM_CFG_VALUE = float(cfg.get("voxcpm_cfg_value", VOXCPM_CFG_VALUE))
         VOXCPM_STEPS = int(cfg.get("voxcpm_steps", VOXCPM_STEPS))
         VOXCPM_BASE_SPEED = float(cfg.get("voxcpm_base_speed", VOXCPM_BASE_SPEED))
@@ -1409,8 +1421,19 @@ def request_local_ai_voice_analysis_raw(
     if CPU_SERVER_URL:
         if server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
             print("  [Route] Analyze = VPS")
-        elif DIARIZER_ENGINE not in ("minicpm",):
+        elif ANALYZE_ON_CPU_SERVER and DIARIZER_ENGINE not in ("minicpm",):
             print("  [Route] Analyze = PC (local) - VPS unreachable, PC carries the load")
+        else:
+            print("  [Route] Analyze = PC GPU (local)")
+    # v28 (James's rule: GPU, never CPU, on this PC): if the LOCAL
+    # server reports a CPU-only torch build, refuse to run analyze on
+    # it - a silent CPU analyze is the load profile that kills this PC.
+    if not (CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/")):
+        _h = check_gpu_server_alive(server_url)
+        if _h is not None and str(_h.get("gpu", "")).strip().upper() == "CPU":
+            print("  [GPU Guard] Local server က CPU mode ဖြစ်နေတယ် (torch CUDA မရ) - analyze ကို CPU နဲ့ မလုပ်ဘူး၊ ရပ်လိုက်တယ်")
+            return None
+
     if not vocals_wav.exists() or vocals_wav.stat().st_size < 1000:
         return None
 
@@ -1568,7 +1591,7 @@ def enrich_zh_segments_with_gpu_director(
             for s in zh_segments
         ]
         analysis = request_local_ai_voice_analysis_raw(
-            (GPU_SERVER_URL if DIARIZER_ENGINE == "minicpm" else cpu_route_url()), vocals_path, seg_payload, work_dir, hw, video_path=video_path
+            (GPU_SERVER_URL if (DIARIZER_ENGINE == "minicpm" or not ANALYZE_ON_CPU_SERVER) else cpu_route_url()), vocals_path, seg_payload, work_dir, hw, video_path=video_path
         )
         if analysis and analysis.get("status") == "ok":
             cache_file.write_text(
@@ -2200,7 +2223,7 @@ def apply_local_ai_casting_and_acting(
             for l in lines
         ]
         analysis = request_local_ai_voice_analysis_raw(
-            (GPU_SERVER_URL if DIARIZER_ENGINE == "minicpm" else cpu_route_url()), vocals_path, seg_payload, work_dir, hw, video_path=video_path
+            (GPU_SERVER_URL if (DIARIZER_ENGINE == "minicpm" or not ANALYZE_ON_CPU_SERVER) else cpu_route_url()), vocals_path, seg_payload, work_dir, hw, video_path=video_path
         )
         if analysis and analysis.get("status") == "ok":
             cache_file.write_text(
@@ -3781,7 +3804,8 @@ def extract_and_remove_vocals(
         if SKIP_VOCAL_REMOVE:
             shutil.copyfile(raw_audio, cached_bgm)
         elif (
-            CPU_SERVER_URL
+            DEMUCS_ON_CPU_SERVER
+            and CPU_SERVER_URL
             and cpu_route_url() == CPU_SERVER_URL
             and request_remote_separate(CPU_SERVER_URL, raw_audio, cached_vocals, cached_bgm)
         ):
@@ -3789,6 +3813,9 @@ def extract_and_remove_vocals(
         else:
             if hw.demucs_device == "cuda":
                 request_gpu_server_free_vram(GPU_SERVER_URL)
+            else:
+                # v28 (James's rule): never run Demucs on this PC's CPU.
+                raise RuntimeError("Demucs: CUDA မရလို့ ရပ်လိုက်တယ် - CPU နဲ့ မလုပ်ဘူး (GPU only)")
             demucs_out = work_dir / "demucs_out"
             run_cmd(
                 [
@@ -3930,11 +3957,11 @@ async def get_dialogue_lines(
                 print(
                     f"  -> 3060 GPU ({ASR_ENGINE.upper()}) ဖြင့် တစ်ခွန်းချင်း တရုတ် SRT အတိအကျ ထုတ်နေပါသည်..."
                 )
-            if CPU_SERVER_URL and ASR_ENGINE != "minicpm":
-                if ASR_ON_CPU_SERVER:
-                    print("  [Route] ASR = VPS (job flow) | Demucs/analyze = VPS")
-                else:
-                    print("  [Route] ASR = PC GPU (local) | Demucs/analyze = VPS")
+            if ASR_ENGINE != "minicpm":
+                _r_asr = "VPS (job flow)" if ASR_ON_CPU_SERVER else "PC GPU"
+                _r_dem = "VPS" if DEMUCS_ON_CPU_SERVER else "PC GPU"
+                _r_ana = "VPS" if ANALYZE_ON_CPU_SERVER else "PC GPU"
+                print(f"  [Route] ASR = {_r_asr} | Demucs = {_r_dem} | Analyze = {_r_ana} (local stages GPU only)")
             w_res = await asyncio.to_thread(
                 request_local_asr_transcribe,
                 cpu_route_url() if (ASR_ON_CPU_SERVER and ASR_ENGINE != "minicpm") else GPU_SERVER_URL,
