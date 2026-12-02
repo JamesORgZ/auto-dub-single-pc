@@ -2670,8 +2670,8 @@ async def _ensure_pro_model(page) -> None:
             loc = page.locator(sel).last
             if await loc.count() > 0 and await loc.is_visible():
                 txt = (await loc.inner_text()).strip()
-                if "pro" in txt.lower():
-                    print("  -> Gemini model is already set to Pro.")
+                if any(k in txt.lower() for k in ("pro", "neon", "deeper")):
+                    print(f"  -> Gemini model is already top tier ({txt}).")
                     return
                 switcher = loc
                 break
@@ -2683,6 +2683,11 @@ async def _ensure_pro_model(page) -> None:
         await asyncio.sleep(0.8)
 
         for opt_sel in [
+            "[role='menuitem']:has-text('Deeper analysis')",
+            "[role='menuitem']:has-text('Neon')",
+            "[role='option']:has-text('Deeper analysis')",
+            "[role='option']:has-text('Neon')",
+            "button:has-text('Deeper analysis')",
             "[role='menuitem']:has-text('Pro')",
             "[role='option']:has-text('Pro')",
             "button:has-text('Pro')",
@@ -2691,7 +2696,7 @@ async def _ensure_pro_model(page) -> None:
             if await opt.count() > 0 and await opt.is_visible():
                 await opt.click(timeout=2000)
                 await asyncio.sleep(0.8)
-                print("  -> Switched Gemini model to Pro!")
+                print("  -> Switched Gemini model to top tier!")
                 return
 
         await page.keyboard.press("Escape")
