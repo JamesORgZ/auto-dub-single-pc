@@ -2992,10 +2992,14 @@ async def _send_prompt_and_get_reply(
             # killing the whole video. Raise instead - the chunk
             # loop's retry resends the prompt.
             _low = current_text.lower()
+            if "go against my guidelines" in _low:
+                raise RuntimeError(f"Gemini Web guidelines refusal: {current_text[:120]}")
             if (
                 "something went wrong" in _low
                 or "having a hard time fulfilling your request" in _low
                 or "can i help you with something else" in _low
+                or "encountering an error" in _low
+                or "try something else" in _low
             ):
                 raise RuntimeError(f"Gemini Web error/deflection reply: {current_text[:120]}")
             # v6: stability by signature (length + first 200 chars), not
@@ -3297,37 +3301,69 @@ async def translate_zh_segments_via_gemini_web(
             page = await _start_fresh_gemini_chat(page)
             await _ensure_pro_model(page)
 
+            async def _get_chunk_lines(sub_chunk, next_after, prev_lines, tag):
+                nonlocal page
+                sub_prompt = build_zh_srt_translation_prompt(
+                    sub_chunk,
+                    next_after_chunk=next_after,
+                    prev_context_lines=prev_lines,
+                )
+                last_err: Optional[Exception] = None
+                for attempt in range(1, 4):
+                    try:
+                        raw = await _send_prompt_and_get_reply(
+                            page, sub_prompt, wait_for_upload=False
+                        )
+                        return parse_translated_chunk_locked_to_asr(raw, sub_chunk)
+                    except Exception as e:
+                        last_err = e
+                        print(
+                            f"  -> [Chunk Retry] {tag} attempt {attempt}/3 failed ({e}); retrying..."
+                        )
+                        await _dismiss_gemini_overlays(page)
+                        if attempt == 2:
+                            page = await _start_fresh_gemini_chat(page)
+                        await asyncio.sleep(3)
+                raise last_err or RuntimeError("Gemini chunk failed")
+
             for c_idx, chunk in enumerate(chunks, start=1):
                 next_after = chunks[c_idx][0] if c_idx < len(chunks) else None
                 print(
                     f"  -> [Gemini Context Translation] တရုတ် SRT ဘာသာပြန်ခိုင်းနေသည် "
                     f"(Chunk {c_idx}/{len(chunks)} | {len(chunk)} lines)..."
                 )
-                prompt = build_zh_srt_translation_prompt(
-                    chunk,
-                    next_after_chunk=next_after,
-                    prev_context_lines=all_lines[-5:] if all_lines else None,
-                )
-                chunk_lines = None
-                last_err: Optional[Exception] = None
-                for attempt in range(1, 4):
-                    try:
-                        raw_reply = await _send_prompt_and_get_reply(
-                            page, prompt, wait_for_upload=False
-                        )
-                        chunk_lines = parse_translated_chunk_locked_to_asr(raw_reply, chunk)
-                        break
-                    except Exception as e:
-                        last_err = e
+                try:
+                    chunk_lines = await _get_chunk_lines(
+                        chunk,
+                        next_after,
+                        all_lines[-5:] if all_lines else None,
+                        f"Chunk {c_idx}/{len(chunks)}",
+                    )
+                except Exception as e:
+                    # v35: resending a guidelines-refused prompt will
+                    # not heal it - split the chunk so the flagged
+                    # lines are isolated into a smaller piece.
+                    if "guidelines" in str(e).lower() and len(chunk) > 12:
+                        mid = len(chunk) // 2
                         print(
-                            f"  -> [Chunk Retry] Chunk {c_idx}/{len(chunks)} attempt {attempt}/3 failed ({e}); retrying..."
+                            f"  -> [Chunk Split] Chunk {c_idx}/{len(chunks)} refused (guidelines); "
+                            f"splitting {len(chunk)} -> {mid}+{len(chunk) - mid} lines..."
                         )
-                        await _dismiss_gemini_overlays(page)
-                        if attempt == 2:
-                            page = await _start_fresh_gemini_chat(page)
-                        await asyncio.sleep(3)
-                if chunk_lines is None:
-                    raise last_err or RuntimeError("Gemini chunk failed")
+                        first = await _get_chunk_lines(
+                            chunk[:mid],
+                            chunk[mid],
+                            all_lines[-5:] if all_lines else None,
+                            f"Chunk {c_idx}a/{len(chunks)}",
+                        )
+                        second = await _get_chunk_lines(
+                            chunk[mid:],
+                            next_after,
+                            first[-5:],
+                            f"Chunk {c_idx}b/{len(chunks)}",
+                        )
+                        chunk_lines = first + second
+                    else:
+                        raise
                 chunk_lines = await _auto_shorten_overlong_chunk(
                     page, chunk_lines, chunk, next_after
                 )
