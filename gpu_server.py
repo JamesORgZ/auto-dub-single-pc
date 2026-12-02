@@ -20,6 +20,16 @@ import soundfile as sf
 import torch
 import torchaudio
 
+# v20: cap CPU threads. On James's PC the combined CPU+GPU load has
+# tripped the power (Kernel-Power 41, no BugCheck) three times; the
+# heavy math runs on the GPU anyway, so 4 CPU threads lose little
+# speed and cut the CPU power draw of every model in this process.
+try:
+    torch.set_num_threads(4)
+    torch.set_num_interop_threads(2)
+except Exception:
+    pass
+
 if not hasattr(torchaudio, "list_audio_backends"):
     torchaudio.list_audio_backends = lambda: ["soundfile"]
 
