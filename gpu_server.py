@@ -1,3 +1,16 @@
+# v22: cap EVERY CPU thread pool (OpenBLAS/MKL/OpenMP), not just
+# torch's - funasr's numpy feature extraction pins all cores during
+# ASR (taskbar showed CPU 100% / GPU 47%), and that sustained
+# all-core load is what trips James's PC power. Must be set before
+# numpy/torch import. Skipped when DUB_SERVER_TOKEN is present:
+# that marks the VPS service, which needs all 12 vCores.
+import os as _os
+
+if not _os.environ.get("DUB_SERVER_TOKEN"):
+    for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        _os.environ.setdefault(_v, "4")
+del _os
+
 import asyncio
 import gc
 import hashlib
@@ -25,8 +38,9 @@ import torchaudio
 # heavy math runs on the GPU anyway, so 4 CPU threads lose little
 # speed and cut the CPU power draw of every model in this process.
 try:
-    torch.set_num_threads(4)
-    torch.set_num_interop_threads(2)
+    if torch.cuda.is_available():
+        torch.set_num_threads(4)
+        torch.set_num_interop_threads(2)
 except Exception:
     pass
 
