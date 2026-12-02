@@ -69,6 +69,34 @@ def migrate_hf_token():
             return
 
 
+def remote_version():
+    """Newest version from two independent sources, max wins.
+
+    v23: raw.githubusercontent.com - even with the ?t= cache-buster -
+    was served stale by an intermediary cache (the updater kept
+    reading 21 minutes after 22 was pushed and verified). The GitHub
+    API travels a different cache path, so ask both.
+    """
+    import base64
+    import json as _json
+
+    best = 0
+    try:
+        best = max(best, int(_get(f"{RAW_VERSION}?t={int(time.time())}").decode().strip() or 0))
+    except Exception:
+        pass
+    try:
+        doc = _json.loads(
+            _get(f"https://api.github.com/repos/{REPO}/contents/version.txt?ref=main").decode()
+        )
+        best = max(best, int(base64.b64decode(doc["content"]).decode().strip() or 0))
+    except Exception:
+        pass
+    if not best:
+        raise RuntimeError("no version source reachable")
+    return best
+
+
 def local_version():
     try:
         with open(os.path.join(HERE, "version.txt")) as f:
@@ -81,9 +109,7 @@ def main():
     migrate_hf_token()
     cur = local_version()
     try:
-        # Cache-buster: raw.githubusercontent.com CDN can serve a stale
-        # version.txt for several minutes after a push.
-        remote = int(_get(f"{RAW_VERSION}?t={int(time.time())}").decode().strip() or 0)
+        remote = remote_version()
     except Exception:
         print(f"[update] check skipped (offline?) - current version {cur}")
         return 0
