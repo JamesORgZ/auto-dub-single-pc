@@ -4336,13 +4336,23 @@ async def build_dub_wav(
             used_refs_by_gender[gender].add(ref_wav)
 
         stem_label = f"{gender}_{dominant_vsize}_{slot}"
-        if key in drama_char_refs and drama_char_refs[key].get("normal"):
+        # v31 (James's rule): a studio ref named exactly like the
+        # character (voice_refs/male_normal_1.wav for male_normal_1)
+        # is a hard lock - it must beat the auto-extracted drama ref,
+        # which previously won for every character with enough lines
+        # (the MC got M1_pure.wav instead of his chosen studio file).
+        exact_lock = bool(
+            ref_wav is not None and ref_wav.name.lower() == f"{stem_label}.wav".lower()
+        )
+        if exact_lock:
+            mode_note = f"LOCKED Studio Ref: {ref_wav.name}"
+        elif key in drama_char_refs and drama_char_refs[key].get("normal"):
             mode_note = f"PURE Auto-Ref: {drama_char_refs[key]['normal'].name}"
         elif ref_wav:
             mode_note = f"LOCKED Studio Ref: {ref_wav.name}"
         else:
             mode_note = "Burmese LoRA (No Ref found)"
-        char_refs[key] = (ref_wav, is_unique, mode_note)
+        char_refs[key] = (ref_wav, is_unique, mode_note, exact_lock)
         print(f"     * {stem_label} ({len(char_lines)} lines) -> {mode_note}")
 
     if gpu_info is not None and MAIN_DUB_ENGINE == "voxcpm":
@@ -4359,11 +4369,14 @@ async def build_dub_wav(
                 continue
 
             key = (line.gender, line.speaker_slot)
+            _studio_ref, _, _, _exact_lock = char_refs[key]
             auto_styles = drama_char_refs.get(key)
-            if auto_styles and auto_styles.get("normal"):
+            if _exact_lock and _studio_ref is not None:
+                ref_wav = _studio_ref
+            elif auto_styles and auto_styles.get("normal"):
                 ref_wav = auto_styles["normal"]
             else:
-                ref_wav, _, _ = char_refs[key]
+                ref_wav = _studio_ref
 
             style_hint, allow_hint = build_voxcpm_emotion_hint(expr)
             char_seed = get_character_seed(line.gender, line.speaker_slot)
