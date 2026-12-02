@@ -1137,7 +1137,14 @@ def _start_remote_watcher(server_url: str, kind: str):
                 try:
                     p = _sep_get_json(server_url, "/analyze_vocals/progress", timeout=8)
                     if p.get("active"):
-                        line = f"    [VPS Analyze] {p.get('phase')} {p.get('done')}/{p.get('total')} ({p.get('pct')}%) | {el}s"
+                        if p.get("phase") == "diarize":
+                            # v24: diarize is one long pyannote call with
+                            # no progress of its own; the done/total still
+                            # hold the finished pitch numbers, and showing
+                            # "100%" for 30 min reads as "stuck". Say so.
+                            line = f"    [VPS Analyze] diarize - pyannote working on VPS (this step has no %) | {el}s"
+                        else:
+                            line = f"    [VPS Analyze] {p.get('phase')} {p.get('done')}/{p.get('total')} ({p.get('pct')}%) | {el}s"
                 except Exception:
                     line = ""
             if not line:
