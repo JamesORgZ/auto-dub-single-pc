@@ -247,6 +247,42 @@ def find_burmese_lora_path() -> Optional[Path]:
         if _has_lora_weights(p) or p.is_file():
             return p
 
+    # v29: a hand-written pin wins over all auto-detection (same
+    # pattern as hf_token.txt). One line: the checkpoint folder path.
+    pin_file = BASE_DIR / "lora_path.txt"
+    try:
+        if pin_file.exists():
+            pinned = pin_file.read_text(encoding="utf-8").strip().strip('"')
+            if pinned:
+                p = Path(pinned)
+                if _has_lora_weights(p) or p.is_file():
+                    return p
+    except Exception:
+        pass
+
+    # v29: deterministic checkpoint pick - the HIGHEST training step
+    # under burmese_lora (covers burmese_lora/checkpoints/step_* and
+    # burmese_lora/<run>/checkpoints/step_*). The old mtime sort tied
+    # across the duplicate checkpoint trees and picked arbitrarily,
+    # which could hand VoxCPM a folder it then failed to load.
+    if AUTO_DETECT_WEBUI_CHECKPOINTS and LORA_DIR.exists():
+        step_dirs: list[tuple[int, Path]] = []
+        latest_dirs: list[Path] = []
+        for d in LORA_DIR.rglob("*"):
+            if not d.is_dir() or not _has_lora_weights(d):
+                continue
+            if d.name == "latest":
+                latest_dirs.append(d)
+            elif d.name.startswith("step"):
+                m = re.search(r"(\d+)$", d.name)
+                if m:
+                    step_dirs.append((int(m.group(1)), d))
+        if step_dirs:
+            step_dirs.sort(key=lambda x: x[0], reverse=True)
+            return step_dirs[0][1]
+        if latest_dirs:
+            return latest_dirs[0]
+
     if _has_lora_weights(LORA_DIR):
         return LORA_DIR
     if _has_lora_weights(LORA_DIR / "latest"):
@@ -1219,13 +1255,19 @@ class VoxCPMManager:
             self.model = VoxCPM.from_pretrained(self.model_path, **load_kwargs)
         except Exception as lora_err:
             if "lora_weights_path" in load_kwargs:
-                print(f"[Warn] LoRA load failed ({lora_err}) -> falling back to base VoxCPM2 model.")
+                print("=" * 62)
+                print(f"  [LoRA] LOAD FAILED: {lora_err}")
+                print(f"  [LoRA] path was: {load_kwargs.get('lora_weights_path')}")
+                print("  [LoRA] TTS will run WITHOUT the Burmese LoRA (lora=No).")
+                print("=" * 62)
                 load_kwargs.pop("lora_weights_path", None)
                 self.lora_path = None
                 self.model = VoxCPM.from_pretrained(self.model_path, **load_kwargs)
             else:
                 raise
 
+        if self.lora_path is not None:
+            print(f"  [LoRA] OK - Burmese LoRA loaded from: {self.lora_path}")
         self.sample_rate = int(getattr(getattr(self.model, "tts_model", None), "sample_rate", 48000))
         return self.model
 

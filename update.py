@@ -24,7 +24,7 @@ RAW_VERSION = f"https://raw.githubusercontent.com/{REPO}/main/version.txt"
 ZIP_URL = f"https://github.com/{REPO}/archive/refs/heads/main.zip"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROTECTED_FILES = {
-    "dub_config.json", "hf_token.txt", "version.txt",
+    "dub_config.json", "hf_token.txt", "version.txt", "lora_path.txt",
     "1_install_single_pc.bat", "2_run_single_pc.bat",
 }
 PROTECTED_DIRS = {
