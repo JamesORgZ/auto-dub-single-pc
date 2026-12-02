@@ -67,6 +67,7 @@ GPU_SERVER_URL = "http://127.0.0.1:8000"
 CPU_SERVER_URL = ""  # v9 hybrid: VPS CPU server for ASR/analyze/Demucs ("" = all local)
 CPU_SERVER_TOKEN = ""
 CPU_SERVER_SSH = ""  # v13: SSH target for the auto-tunnel (e.g. "root@66.179.242.94"); "" = no auto-tunnel
+ASR_ON_CPU_SERVER = False  # v16: ASR stays on the local GPU by default (James's choice 2026-12-02); "asr_on_cpu_server": true in dub_config.json sends ASR to the VPS job flow instead
 
 VOXCPM_CFG_VALUE = 1.65
 VOXCPM_STEPS = 15
@@ -132,7 +133,7 @@ def load_runtime_config() -> None:
     """app.py မှ သိမ်းထားသော dub_config.json Setting များကို အလိုအလျောက် ဖတ်ယူခြင်း"""
     global ASR_ENGINE, DIARIZER_ENGINE, HF_TOKEN, MAIN_DUB_ENGINE, USE_GPU_SERVER
     global GPU_SERVER_URL, VOXCPM_CFG_VALUE, VOXCPM_STEPS, VOXCPM_BASE_SPEED
-    global CPU_SERVER_URL, CPU_SERVER_TOKEN, CPU_SERVER_SSH
+    global CPU_SERVER_URL, CPU_SERVER_TOKEN, CPU_SERVER_SSH, ASR_ON_CPU_SERVER
     global USE_VOICE_REFS_FOR_VOXCPM, AUTO_EXTRACT_DRAMA_VOICE_REFS, ENABLE_EMOTION_ACTING, ENABLE_VOXCPM_EMOTION_HINT
     global ENABLE_GEMINI_TIMING_FIT, AUTO_SHORTEN_LONG_LINES_WITH_GEMINI
     global EXPORT_NEON_HIGH_ASS, AUTO_SELECT_PRO, SKIP_IF_ALL_OUTPUT_EXISTS
@@ -157,6 +158,7 @@ def load_runtime_config() -> None:
         CPU_SERVER_URL = str(cfg.get("cpu_server_url", CPU_SERVER_URL)).strip()
         CPU_SERVER_TOKEN = str(cfg.get("cpu_server_token", CPU_SERVER_TOKEN)).strip()
         CPU_SERVER_SSH = str(cfg.get("cpu_server_ssh", CPU_SERVER_SSH)).strip()
+        ASR_ON_CPU_SERVER = bool(cfg.get("asr_on_cpu_server", ASR_ON_CPU_SERVER))
         VOXCPM_CFG_VALUE = float(cfg.get("voxcpm_cfg_value", VOXCPM_CFG_VALUE))
         VOXCPM_STEPS = int(cfg.get("voxcpm_steps", VOXCPM_STEPS))
         VOXCPM_BASE_SPEED = float(cfg.get("voxcpm_base_speed", VOXCPM_BASE_SPEED))
@@ -3870,9 +3872,14 @@ async def get_dialogue_lines(
                 print(
                     f"  -> 3060 GPU ({ASR_ENGINE.upper()}) ဖြင့် တစ်ခွန်းချင်း တရုတ် SRT အတိအကျ ထုတ်နေပါသည်..."
                 )
+            if CPU_SERVER_URL and ASR_ENGINE != "minicpm":
+                if ASR_ON_CPU_SERVER:
+                    print("  [Route] ASR = VPS (job flow) | Demucs/analyze = VPS")
+                else:
+                    print("  [Route] ASR = PC GPU (local) | Demucs/analyze = VPS")
             w_res = await asyncio.to_thread(
                 request_local_asr_transcribe,
-                GPU_SERVER_URL if ASR_ENGINE == "minicpm" else cpu_route_url(),
+                cpu_route_url() if (ASR_ON_CPU_SERVER and ASR_ENGINE != "minicpm") else GPU_SERVER_URL,
                 vocals_path,
                 work_dir,
                 hw,
