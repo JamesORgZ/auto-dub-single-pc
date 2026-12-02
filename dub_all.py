@@ -1373,6 +1373,14 @@ def request_local_ai_voice_analysis_raw(
     hw: HardwareProfile,
     video_path: Optional[Path] = None,
 ) -> Optional[dict]:
+    # v21: make the analyze route visible in the dub window (like the
+    # ASR [Route] line) - if a run dies, the last lines must show
+    # exactly which machine was carrying the heaviest CPU stage.
+    if CPU_SERVER_URL:
+        if server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
+            print("  [Route] Analyze = VPS")
+        elif DIARIZER_ENGINE not in ("minicpm",):
+            print("  [Route] Analyze = PC (local) - VPS unreachable, PC carries the load")
     if not vocals_wav.exists() or vocals_wav.stat().st_size < 1000:
         return None
 
