@@ -1250,6 +1250,28 @@ class VoxCPMManager:
         }
         if self.lora_path is not None:
             load_kwargs["lora_weights_path"] = str(self.lora_path)
+            # v30: hand VoxCPM the checkpoint's OWN lora_config.json.
+            # Without a config it guesses defaults (r=8, lm+dit only);
+            # a rank/target mismatch then makes the weight copy throw
+            # and the whole LoRA silently falls back to the base model
+            # (James's step_0006000 run, 2026-12-02).
+            try:
+                try:
+                    from voxcpm.model.voxcpm2 import LoRAConfig as _LC
+                except Exception:
+                    from voxcpm.model.voxcpm import LoRAConfig as _LC
+                _cfg_file = Path(self.lora_path) / "lora_config.json"
+                if _cfg_file.exists():
+                    _raw = json.loads(_cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(_raw, dict) and isinstance(_raw.get("lora_config"), dict):
+                        _raw = _raw["lora_config"]
+                    _fields = set(getattr(_LC, "model_fields", None) or getattr(_LC, "__fields__", {}))
+                    _kw = {k: v for k, v in _raw.items() if k in _fields}
+                    if _kw:
+                        load_kwargs["lora_config"] = _LC(**_kw)
+                        print(f"  [LoRA] Using checkpoint lora_config.json: {_kw}")
+            except Exception as _cfg_err:
+                print(f"  [LoRA] lora_config.json read failed ({_cfg_err}); VoxCPM default config will be used")
 
         try:
             self.model = VoxCPM.from_pretrained(self.model_path, **load_kwargs)
