@@ -814,11 +814,22 @@ def cpu_route_url() -> str:
     if _CPU_ROUTE_CACHE["url"] is None:
         _ensure_tunnel()
         if check_gpu_server_alive(CPU_SERVER_URL):
-            print(f"  [CPU Server ON] {CPU_SERVER_URL} (VPS) -> ASR/analyze/Demucs \u1000\u102d\u102f VPS \u1019\u103e\u102c \u101c\u102f\u1015\u103a\u1019\u100a\u103a")
+            print(f"  [CPU Server ON] {CPU_SERVER_URL} (VPS) -> analyze/Demucs \u1000\u102d\u102f VPS \u1019\u103e\u102c \u101c\u102f\u1015\u103a\u1019\u100a\u103a")
             _CPU_ROUTE_CACHE["url"] = CPU_SERVER_URL
         else:
             print(f"  [CPU Server OFF] {CPU_SERVER_URL} \u1006\u1000\u103a\u101e\u103d\u101a\u103a \u1019\u101b -> local GPU server \u1015\u1032 \u101e\u102f\u1036\u1038\u1019\u100a\u103a (PC load \u1010\u1000\u103a\u1014\u102d\u102f\u1004\u103a\u101e\u100a\u103a)")
             _CPU_ROUTE_CACHE["url"] = GPU_SERVER_URL
+    elif _CPU_ROUTE_CACHE["url"] == CPU_SERVER_URL:
+        # v18: the tunnel has died mid-run twice (10054 -> 10061) while
+        # this cache still said ON. Re-probe on every later call and
+        # respawn the tunnel if it dropped; if it stays down, use the
+        # local server for this stage only - the next stage re-checks.
+        if not check_gpu_server_alive(CPU_SERVER_URL):
+            print("  [Tunnel] connection dropped - reopening...")
+            _ensure_tunnel()
+            if not check_gpu_server_alive(CPU_SERVER_URL):
+                print("  [CPU Server OFF] tunnel down -> local GPU server for this stage")
+                return GPU_SERVER_URL
     return _CPU_ROUTE_CACHE["url"]
 
 
