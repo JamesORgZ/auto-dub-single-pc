@@ -909,6 +909,11 @@ def _sep_download_resume(server_url: str, job_id: str, stem: str,
                         have += len(chunk)
         except Exception as e:
             print(f"    [CPU Server] {stem} download interrupted ({e}); resume from {have // (1024 * 1024)} MB...")
+            # v27: 10061 means the tunnel process itself is gone -
+            # respawn it instead of burning all 80 attempts against a
+            # dead port while the finished stems sit on the VPS.
+            if "10061" in str(e):
+                _ensure_tunnel()
             _time.sleep(5)
     return dest.exists() and (not total or dest.stat().st_size == total)
 
@@ -967,6 +972,10 @@ def request_remote_separate(server_url: str, raw_audio: Path, out_vocals: Path, 
             try:
                 status = _sep_get_json(server_url, f"/separate_vocals/status/{job_id}")
             except Exception:
+                # v27: a dead tunnel fails every poll - try to respawn
+                # it (health-checks first, so this is cheap when the
+                # outage is on the VPS side instead).
+                _ensure_tunnel()
                 _time.sleep(20)
                 continue
             state = status.get("state")
