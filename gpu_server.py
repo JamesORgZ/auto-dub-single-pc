@@ -3940,9 +3940,31 @@ def _separate_vocals_sync(job_id: str, audio_bytes: bytes, filename: str) -> dic
         "-d", device, "-o", str(out_dir), str(src),
     ]
     print(f"  [Separate] Demucs ({device}) job {job_id} ...")
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"demucs failed: {(r.stderr or r.stdout)[-800:]}")
+    # v26: stream stderr and parse demucs's tqdm bar so the job state
+    # carries a real progress % the client can show. Before, the run
+    # was captured and discarded - the VPS side stayed a black box
+    # for the whole 30-60 min separation.
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    tail = ""
+    last_pct = -1
+    while True:
+        chunk = os.read(proc.stderr.fileno(), 4096)
+        if not chunk:
+            break
+        tail = (tail + chunk.decode("utf-8", "ignore"))[-1600:]
+        m = None
+        for m in re.finditer(r"(\d{1,3})%\|", tail):
+            pass
+        if m:
+            pct = int(m.group(1))
+            if pct != last_pct:
+                last_pct = pct
+                st = _SEP_STATE.get(job_id)
+                if st is not None:
+                    st["pct"] = pct
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(f"demucs failed: {tail[-800:]}")
     stem_dir = out_dir / "htdemucs" / "input"
     vocals = stem_dir / "vocals.wav"
     no_vocals = stem_dir / "no_vocals.wav"
@@ -4075,6 +4097,7 @@ async def separate_vocals_status(job_id: str) -> JSONResponse:
     out = {
         "status": "ok", "state": st.get("state"),
         "device": st.get("device"), "error": st.get("error") or "",
+        "pct": st.get("pct"),
     }
     if st.get("state") == "done":
         stem_dir = _SEP_JOBS_DIR / job_id / "out" / "htdemucs" / "input"
