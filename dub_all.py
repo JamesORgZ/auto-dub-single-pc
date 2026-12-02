@@ -1321,7 +1321,12 @@ def request_local_asr_transcribe(
         method="POST",
     )
 
-    timeout_sec = 1500.0 if use_omni else 360.0
+    # v19: 360s was too small for a COLD server - the first run spent
+    # ~18 min downloading Paraformer/VAD/ct-punc models while the
+    # client gave up at 360s, even though the server finished the
+    # ASR fine (83s) and its result was thrown away. Warm ASR takes
+    # ~2-3 min, so 1800s is pure headroom for the one-time cold load.
+    timeout_sec = 1500.0 if use_omni else 1800.0
     if not use_omni and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
         timeout_sec = 1800.0  # v9: Paraformer on VPS CPU is slower than on the 3060
     # v11: the VPS route rides an SSH tunnel that can drop mid-request;
@@ -1330,6 +1335,10 @@ def request_local_asr_transcribe(
     attempts = 1
     if not use_omni and CPU_SERVER_URL and server_url.rstrip("/") == CPU_SERVER_URL.rstrip("/"):
         attempts = 3
+    elif not use_omni:
+        # v19: one retry on the local route too - if attempt 1 died on
+        # a cold-start timeout, the server is warm by the retry.
+        attempts = 2
     import time as _time
     for _attempt in range(attempts):
         try:
