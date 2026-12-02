@@ -2868,6 +2868,27 @@ async def _dismiss_gemini_overlays(page) -> None:
         pass
 
 
+async def _start_fresh_gemini_chat(page) -> None:
+    """v32: begin from a clean conversation. The persistent profile
+    can restore the last-open (long, personal) chat, and Gemini
+    errors out ("Sorry, something went wrong") when a big prompt
+    lands in a very long conversation."""
+    try:
+        await page.goto(GEMINI_URL, wait_until="domcontentloaded")
+        await asyncio.sleep(1.5)
+        for sel in ("a[href='/app']", "text=New chat", "text=New conversation"):
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() > 0 and await loc.is_visible():
+                    await loc.click(timeout=2500)
+                    await asyncio.sleep(1.5)
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
 async def _send_prompt_and_get_reply(
     page,
     prompt_text: str,
@@ -2941,6 +2962,12 @@ async def _send_prompt_and_get_reply(
         if current_text and current_text != prev_reply and (
             "-->" in current_text or "|" in current_text or len(current_text) > 35
         ):
+            # v32: Gemini's own failure notice is 58 chars, so it
+            # passed the length check and got "parsed" as a reply,
+            # killing the whole video. Raise instead - the chunk
+            # loop's retry resends the prompt.
+            if "something went wrong" in current_text.lower():
+                raise RuntimeError(f"Gemini Web error reply: {current_text[:120]}")
             # v6: stability by signature (length + first 200 chars), not
             # exact equality - Gemini's UI re-renders the reply node and
             # tiny trailing diffs kept resetting the v5 exact-match check,
@@ -3238,6 +3265,7 @@ async def translate_zh_segments_via_gemini_web(
                 input("  Press Enter when Gemini chat is ready...")
 
             await _ensure_pro_model(page)
+            await _start_fresh_gemini_chat(page)
 
             for c_idx, chunk in enumerate(chunks, start=1):
                 next_after = chunks[c_idx][0] if c_idx < len(chunks) else None
@@ -3250,21 +3278,26 @@ async def translate_zh_segments_via_gemini_web(
                     next_after_chunk=next_after,
                     prev_context_lines=all_lines[-5:] if all_lines else None,
                 )
-                try:
-                    raw_reply = await _send_prompt_and_get_reply(
-                        page, prompt, wait_for_upload=False
-                    )
-                except Exception as e:
-                    print(
-                        f"  -> [Chunk Retry] Chunk {c_idx}/{len(chunks)} send failed ({e}); "
-                        "clearing overlays and retrying once..."
-                    )
-                    await _dismiss_gemini_overlays(page)
-                    await asyncio.sleep(3)
-                    raw_reply = await _send_prompt_and_get_reply(
-                        page, prompt, wait_for_upload=False
-                    )
-                chunk_lines = parse_translated_chunk_locked_to_asr(raw_reply, chunk)
+                chunk_lines = None
+                last_err: Optional[Exception] = None
+                for attempt in range(1, 4):
+                    try:
+                        raw_reply = await _send_prompt_and_get_reply(
+                            page, prompt, wait_for_upload=False
+                        )
+                        chunk_lines = parse_translated_chunk_locked_to_asr(raw_reply, chunk)
+                        break
+                    except Exception as e:
+                        last_err = e
+                        print(
+                            f"  -> [Chunk Retry] Chunk {c_idx}/{len(chunks)} attempt {attempt}/3 failed ({e}); retrying..."
+                        )
+                        await _dismiss_gemini_overlays(page)
+                        if attempt == 2:
+                            await _start_fresh_gemini_chat(page)
+                        await asyncio.sleep(3)
+                if chunk_lines is None:
+                    raise last_err or RuntimeError("Gemini chunk failed")
                 chunk_lines = await _auto_shorten_overlong_chunk(
                     page, chunk_lines, chunk, next_after
                 )
