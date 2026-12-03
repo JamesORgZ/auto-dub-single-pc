@@ -2334,37 +2334,45 @@ def request_voxcpm_from_gpu_server(
     is_inner_monologue: bool = False,
 ) -> bool:
     url = server_url.rstrip("/") + "/tts_voxcpm"
-    boundary = f"----DubBoundary{uuid.uuid4().hex}"
-    body = io.BytesIO()
 
-    def add_field(name: str, value: str) -> None:
-        body.write(f"--{boundary}\r\n".encode("utf-8"))
-        body.write(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
-        body.write(f"{value}\r\n".encode("utf-8"))
+    def _build_payload(use_seed: int) -> tuple[bytes, str]:
+        boundary = f"----DubBoundary{uuid.uuid4().hex}"
+        body = io.BytesIO()
 
-    add_field("text", text)
-    add_field("style_hint", style_hint)
-    add_field("cfg_value", str(VOXCPM_CFG_VALUE))
-    add_field("inference_timesteps", str(VOXCPM_STEPS))
-    add_field("seed", str(seed))
-    add_field("use_style_hint", "true" if use_style_hint else "false")
-    add_field("is_inner_monologue", "true" if is_inner_monologue else "false")
+        def add_field(name: str, value: str) -> None:
+            body.write(f"--{boundary}\\r\\n".encode("utf-8"))
+            body.write(f'Content-Disposition: form-data; name="{name}"\\r\\n\\r\\n'.encode("utf-8"))
+            body.write(f"{value}\\r\\n".encode("utf-8"))
 
-    if ref_wav is not None and ref_wav.exists() and ref_wav.stat().st_size > 0:
-        body.write(f"--{boundary}\r\n".encode("utf-8"))
-        body.write(
-            f'Content-Disposition: form-data; name="ref_audio"; filename="{ref_wav.name}"\r\n'.encode(
-                "utf-8"
+        add_field("text", text)
+        add_field("style_hint", style_hint)
+        add_field("cfg_value", str(VOXCPM_CFG_VALUE))
+        add_field("inference_timesteps", str(VOXCPM_STEPS))
+        add_field("seed", str(use_seed))
+        add_field("use_style_hint", "true" if use_style_hint else "false")
+        add_field("is_inner_monologue", "true" if is_inner_monologue else "false")
+
+        if ref_wav is not None and ref_wav.exists() and ref_wav.stat().st_size > 0:
+            body.write(f"--{boundary}\\r\\n".encode("utf-8"))
+            body.write(
+                f'Content-Disposition: form-data; name="ref_audio"; filename="{ref_wav.name}"\\r\\n'.encode(
+                    "utf-8"
+                )
             )
-        )
-        body.write(b"Content-Type: audio/wav\r\n\r\n")
-        body.write(ref_wav.read_bytes())
-        body.write(b"\r\n")
+            body.write(b"Content-Type: audio/wav\\r\\n\\r\\n")
+            body.write(ref_wav.read_bytes())
+            body.write(b"\\r\\n")
 
-    body.write(f"--{boundary}--\r\n".encode("utf-8"))
-    payload = body.getvalue()
+        body.write(f"--{boundary}--\\r\\n".encode("utf-8"))
+        return body.getvalue(), boundary
 
     for attempt in range(1, 3):
+        # v38: a rambling line used to be re-sent byte-identical (same
+        # seed), so the retry rambled for exactly as long and timed
+        # out again. Rebuild per attempt with a shifted seed so the
+        # retry is a genuinely fresh generation.
+        use_seed = seed if seed < 0 else seed + attempt - 1
+        payload, boundary = _build_payload(use_seed)
         req = urllib.request.Request(
             url,
             data=payload,
@@ -2375,7 +2383,10 @@ def request_voxcpm_from_gpu_server(
             method="POST",
         )
         try:
-            with _NO_PROXY_OPENER.open(req, timeout=180.0) as resp:
+            # v38: 180s was shorter than one slow line's generation
+            # (~7.5 min observed) - the line fell back to Edge-TTS
+            # while the server was still happily generating it.
+            with _NO_PROXY_OPENER.open(req, timeout=600.0) as resp:
                 if resp.status == 200:
                     out_wav.write_bytes(resp.read())
                     if out_wav.exists() and out_wav.stat().st_size > 100:
@@ -2383,7 +2394,6 @@ def request_voxcpm_from_gpu_server(
         except Exception as e:
             print(f"  [GPU Server Error attempt {attempt}/2] {e}")
     return False
-
 
 # ======================== AUDIO NORMALIZATION & TIMING HELPERS ========================
 def build_atempo_chain(speed: float) -> str:
