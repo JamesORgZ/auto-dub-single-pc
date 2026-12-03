@@ -84,6 +84,7 @@ VOXCPM_BASE_SPEED = 1.12
 
 # Voice Locking & Pure Single-Speaker Ref Extraction
 USE_VOICE_REFS_FOR_VOXCPM = False
+VOICE_CAST_UI = True  # v40: browser UI for picking each character's voice before TTS
 AUTO_EXTRACT_DRAMA_VOICE_REFS = False          # True = အခြားအသံလုံးဝမပါတဲ့ Pure Single-Speaker Ref ကိုသာ စစ်ယူသုံးမည် (မသန့်ရင် voice_refs/ ကို Fallback ယူမည်)
 AUTO_REF_MIN_SEC = 2.2
 AUTO_REF_MAX_SEC = 6.5
@@ -144,7 +145,7 @@ def load_runtime_config() -> None:
     global GPU_SERVER_URL, VOXCPM_CFG_VALUE, VOXCPM_STEPS, VOXCPM_BASE_SPEED
     global CPU_SERVER_URL, CPU_SERVER_TOKEN, CPU_SERVER_SSH, ASR_ON_CPU_SERVER
     global DEMUCS_ON_CPU_SERVER, ANALYZE_ON_CPU_SERVER
-    global USE_VOICE_REFS_FOR_VOXCPM, AUTO_EXTRACT_DRAMA_VOICE_REFS, ENABLE_EMOTION_ACTING, ENABLE_VOXCPM_EMOTION_HINT
+    global USE_VOICE_REFS_FOR_VOXCPM, AUTO_EXTRACT_DRAMA_VOICE_REFS, ENABLE_EMOTION_ACTING, ENABLE_VOXCPM_EMOTION_HINT, VOICE_CAST_UI
     global ENABLE_GEMINI_TIMING_FIT, AUTO_SHORTEN_LONG_LINES_WITH_GEMINI
     global EXPORT_NEON_HIGH_ASS, AUTO_SELECT_PRO, SKIP_IF_ALL_OUTPUT_EXISTS
     global SKIP_VOCAL_REMOVE, NO_MID_SENTENCE_CUT, ENFORCE_GLOBAL_NON_OVERLAP
@@ -176,6 +177,7 @@ def load_runtime_config() -> None:
         VOXCPM_BASE_SPEED = float(cfg.get("voxcpm_base_speed", VOXCPM_BASE_SPEED))
         MAX_TTS_SPEED = float(cfg.get("max_tts_speed", MAX_TTS_SPEED))
         USE_VOICE_REFS_FOR_VOXCPM = bool(cfg.get("use_voice_refs", USE_VOICE_REFS_FOR_VOXCPM))
+        VOICE_CAST_UI = bool(cfg.get("voice_cast_ui", VOICE_CAST_UI))
         AUTO_EXTRACT_DRAMA_VOICE_REFS = bool(
             cfg.get("auto_extract_drama_voice_refs", AUTO_EXTRACT_DRAMA_VOICE_REFS)
         )
@@ -4474,6 +4476,104 @@ async def build_dub_wav(
             mode_note = "Burmese LoRA (No Ref found)"
         char_refs[key] = (ref_wav, is_unique, mode_note, exact_lock)
         print(f"     * {stem_label} ({len(char_lines)} lines) -> {mode_note}")
+
+    # v40: James picks each character's voice himself in a local web
+    # UI (voice_ui.py) before TTS starts. Config: voice_cast_ui.
+    if VOICE_CAST_UI and MAIN_DUB_ENGINE == "voxcpm" and grouped_lines:
+        try:
+            import voice_ui as _vui
+
+            _pool = sorted(VOICE_REFS_DIR.glob("*.wav"), key=lambda p: p.name.lower())
+            _audio_map: dict[str, Path] = {}
+            _options_by_id: dict[str, tuple[str, Optional[Path]]] = {}
+            _studio_id: dict[Path, str] = {}
+            for _j, _p in enumerate(_pool):
+                _oid = f"s{_j}"
+                _studio_id[_p] = _oid
+                _audio_map[_oid] = _p
+                _options_by_id[_oid] = (_p.name, _p)
+            _options_by_id["none"] = ("No Ref", None)
+
+            _chars = []
+            for _ci, (_key, _clines) in enumerate(sorted(grouped_lines.items())):
+                _gender, _slot = _key
+                _vsize = _clines[0].voice_size if _clines else "normal"
+                _studio_ref, _uniq, _note, _lock = char_refs[_key]
+                _auto = drama_char_refs.get(_key) or {}
+                _opts = []
+                for _style, _p in sorted(_auto.items()):
+                    if _p is None:
+                        continue
+                    _oid = f"a{_ci}_{_style}"
+                    _audio_map[_oid] = _p
+                    _options_by_id[_oid] = (_p.name, _p)
+                    _opts.append({"id": _oid, "name": _p.name, "kind": "auto"})
+                _same = [p for p in _pool if p.name.lower().startswith(_gender)]
+                _other = [p for p in _pool if not p.name.lower().startswith(_gender)]
+                for _p in _same + _other:
+                    _opts.append({"id": _studio_id[_p], "name": _p.name, "kind": "studio"})
+                _opts.append({"id": "none", "name": "No Ref (LoRA only)", "kind": "none"})
+                if _lock and _studio_ref is not None and _studio_ref in _studio_id:
+                    _cur = _studio_id[_studio_ref]
+                elif _auto.get("normal") is not None:
+                    _cur = f"a{_ci}_normal"
+                elif _studio_ref is not None and _studio_ref in _studio_id:
+                    _cur = _studio_id[_studio_ref]
+                else:
+                    _cur = "none"
+                _samples = [
+                    cl.burmese_text.strip()
+                    for cl in _clines
+                    if cl.burmese_text and cl.burmese_text.strip()
+                ][:4]
+                _chars.append({
+                    "id": f"{_gender}:{_slot}",
+                    "label": f"{_gender}_{_vsize}_{_slot}",
+                    "gender": _gender,
+                    "lines": len(_clines),
+                    "samples": _samples,
+                    "current": _cur,
+                    "auto": _cur,
+                    "options": _opts,
+                })
+
+            _saved_file = work_dir / "voice_cast_ui.json"
+            _saved = {}
+            if _saved_file.exists():
+                try:
+                    _saved = json.loads(_saved_file.read_text(encoding="utf-8"))
+                except Exception:
+                    _saved = {}
+            _picks = _vui.pick_voices(
+                f"Voice Casting - {drama_stem or 'video'}",
+                _chars,
+                _audio_map,
+                saved=_saved,
+            )
+            if _picks:
+                _new_saved = {}
+                for _cid, _oid in _picks.items():
+                    _g, _s = _cid.split(":")
+                    _key2 = (_g, int(_s))
+                    if _key2 not in char_refs or _oid not in _options_by_id:
+                        continue
+                    _name, _path = _options_by_id[_oid]
+                    _new_saved[_cid] = _name
+                    if _oid == "none":
+                        drama_char_refs[_key2] = {}
+                        char_refs[_key2] = (None, True, "UI Pick: No Ref", True)
+                    else:
+                        char_refs[_key2] = (_path, True, f"UI Pick: {_name}", True)
+                    print(f"     * [Voice UI] {_key2[0]}_{_key2[1]} -> {_name}")
+                try:
+                    _saved_file.write_text(
+                        json.dumps(_new_saved, ensure_ascii=False, indent=1),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+        except Exception as _e:
+            print(f"  -> [Voice UI] skipped ({_e}); using automatic casting.")
 
     if gpu_info is not None and MAIN_DUB_ENGINE == "voxcpm":
         lora_active = bool(gpu_info.get("lora_loaded"))
