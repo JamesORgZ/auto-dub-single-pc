@@ -2340,9 +2340,9 @@ def request_voxcpm_from_gpu_server(
         body = io.BytesIO()
 
         def add_field(name: str, value: str) -> None:
-            body.write(f"--{boundary}\\r\\n".encode("utf-8"))
-            body.write(f'Content-Disposition: form-data; name="{name}"\\r\\n\\r\\n'.encode("utf-8"))
-            body.write(f"{value}\\r\\n".encode("utf-8"))
+            body.write(f"--{boundary}\r\n".encode("utf-8"))
+            body.write(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+            body.write(f"{value}\r\n".encode("utf-8"))
 
         add_field("text", text)
         add_field("style_hint", style_hint)
@@ -2353,17 +2353,17 @@ def request_voxcpm_from_gpu_server(
         add_field("is_inner_monologue", "true" if is_inner_monologue else "false")
 
         if ref_wav is not None and ref_wav.exists() and ref_wav.stat().st_size > 0:
-            body.write(f"--{boundary}\\r\\n".encode("utf-8"))
+            body.write(f"--{boundary}\r\n".encode("utf-8"))
             body.write(
-                f'Content-Disposition: form-data; name="ref_audio"; filename="{ref_wav.name}"\\r\\n'.encode(
+                f'Content-Disposition: form-data; name="ref_audio"; filename="{ref_wav.name}"\r\n'.encode(
                     "utf-8"
                 )
             )
-            body.write(b"Content-Type: audio/wav\\r\\n\\r\\n")
+            body.write(b"Content-Type: audio/wav\r\n\r\n")
             body.write(ref_wav.read_bytes())
-            body.write(b"\\r\\n")
+            body.write(b"\r\n")
 
-        body.write(f"--{boundary}--\\r\\n".encode("utf-8"))
+        body.write(f"--{boundary}--\r\n".encode("utf-8"))
         return body.getvalue(), boundary
 
     for attempt in range(1, 3):
